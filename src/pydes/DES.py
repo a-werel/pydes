@@ -358,21 +358,76 @@ class DES:
     def step(self, state: DESState, fitness_fn: Callable) -> DESState:
         state = self._update_logs(state, fitness_fn)
         state = self._generate_new_population(state)
-        raw_fitness, num_evaluated = self._evaluate_population(state.population, state.n_evals, fitness_fn)
+        raw_fitness, num_evaluated = self._evaluate_population(
+            state.population, state.n_evals, fitness_fn
+        )
         repaired_population = self.constraint_handler.repair(state.population)
-        
-        penalty = self.constraint_handler.penalize(raw_fitness, state.population, repaired_population, state.worst_fitness)
+
+        penalty = self.constraint_handler.penalize(
+            raw_fitness, state.population, repaired_population, state.worst_fitness
+        )
         worst_fitness = max(state.worst_fitness, max(penalty))
-        dataclasses.replace(state, worst_fitness=worst_fitness, n_evals=state.n_evals + num_evaluated)
-        stop = (state.n_evals + num_evaluated) < self.budget and state.fitness[0] <= self.stop_fitness
+        dataclasses.replace(
+            state, worst_fitness=worst_fitness, n_evals=state.n_evals + num_evaluated
+        )
+        stop = (state.n_evals + num_evaluated) < self.budget and state.fitness[
+            0
+        ] <= self.stop_fitness
         return dataclasses.replace(state, stop=stop)
-    
+
     def ask(self, state: DESState) -> tuple[NDArray, DESState]:
         return state.population, state
-    
+
     def tell(self, population: NDArray, fitness: NDArray, state: DESState) -> DESState:
-        self._validate_population(population)
-        self._update_logs(state)
-        self._generate_new_population(state)
-        
-    
+        in_bounds = np.all(
+            (state.population >= self.lower) & (state.population <= self.upper), axis=1
+        )
+        fitness = np.asarray(fitness, self.dtype)
+        # NaN/Inf from the user's fitness would break sorting - replace with max_x
+        masked = np.where(
+            in_bounds, self.constraint_handler._delete_infs_nans(fitness), self.max_x
+        )
+        num_evaled = min(np.sum(in_bounds).astype(np.int32), max(self.budget - state.n_evals, 0))
+        was_evaluated = bool(state.evaluated)
+
+        if not was_evaluated:
+            # First evaluation (R L213-217): no penalty and no best update,
+            # only worst is initialized from this population.
+            state = dataclasses.replace(
+                state,
+                fitness=masked,
+                worst_fitness=np.max(masked),
+                evaluated=np.asarray(True),
+                n_evals=state.n_evals + num_evaled,
+            )
+        else:
+            # Penalty uses worst from BEFORE this evaluation (R L132)
+            penalized = self.constraint_handler.penalize(
+                masked, population, state.population_repaired, state.worst_fitness
+            )
+
+            # Best from the RAW fitness, before penalty (R L326-333).
+            # The stored point is the repaired one - only it is feasible.
+            best_idx = int(np.argmin(masked))
+            best_fitness, best_individual = state.best_fitness, state.best_individual
+            if masked[best_idx] < best_fitness:
+                best_fitness = masked[best_idx]
+                source = state.population if self.lamarckism else state.population_repaired
+                best_individual = source[best_idx]
+
+            # Worst from the RAW fitness, updated only after the penalty (R L336-339)
+            worst_fitness = np.maximum(state.worst_fitness, np.max(masked))
+
+            state = dataclasses.replace(
+                state,
+                fitness=penalized,
+                best_fitness=best_fitness,
+                best_individual=best_individual,
+                worst_fitness=worst_fitness,
+                n_evals=state.n_evals + num_evaled,
+            )
+
+        stop = was_evaluated & (state.fitness[0] <= self.stop_fitness)
+        state = dataclasses.replace(state, stop_reached=stop)
+        state = self._generate_new_population(state)
+        return state
