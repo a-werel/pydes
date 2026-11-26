@@ -47,8 +47,21 @@ class ConstraintHandler:
     def repair(self, population: NDArray) -> NDArray:
         return self.bounce_back_boundary(population, None)
     
-    def penalize(self, raw_fitness, population, repaired, worst_fitness) -> NDArray:
-        ...
+    def penalize(
+        self, raw_fitness: NDArray, population: NDArray, repaired: NDArray, worst_fitness
+    ) -> NDArray:
+        changed = population != repaired
+        if self.repaired_detect_mode == "all":
+            repaired_individual = np.all(changed, axis=1)
+        else:
+            repaired_individual = np.any(changed, axis=1)
+
+        with np.errstate(over="ignore", invalid="ignore"):
+            distance = np.sum(np.square(population - repaired), axis=1)
+            penalized = worst_fitness + self.penalty_coef * distance
+
+        fitness = np.where(repaired_individual, penalized, raw_fitness)
+        return self._delete_infs_nans(fitness)
     
     def bounce_back_boundary(self, population: NDArray, fitness: NDArray | None = None) -> NDArray:
         """Repairs out-of-bounds points with reflection.

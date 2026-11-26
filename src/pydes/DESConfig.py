@@ -19,7 +19,7 @@ class DESConfig:
     epsilon: float = 1e-2  # ε - scale of the isotropic N(0, I) noise
     epsilon_decay: float | None = None  # c_ε - ε * (1 - c_ε)^(t/2), default 2/N^2
     history_size: int | None = None  # H, default 6 + 3*sqrt(N)
-    max_iter: int | None = None  # size of the log buffers
+    log_buffer_size: int | None = None  # size of the log buffers, default budget // (population_size + 1)
     stop_fitness: float = -np.inf
     lamarckism: bool = False
     # Obiekt konfigurator sposobu

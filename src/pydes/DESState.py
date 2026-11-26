@@ -29,7 +29,7 @@ class DESState:
     diffs: NDArray  # (lambda, N) - last diffs (diagnostics)
     seed: int
 
-    # Diagnostic logs: preallocated fixed-size buffers (max_iter)
+    # Diagnostic logs: preallocated fixed-size buffers (log_buffer_size)
     ft_log: NDArray | None = None
     value_log: NDArray | None = None
     mean_log: NDArray | None = None

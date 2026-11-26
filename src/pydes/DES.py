@@ -11,7 +11,8 @@ from pydes.DESState import DESState
 
 
 class DES:
-    def __init__(self, config: DESConfig):
+    def __init__(self, config: DESConfig, seed: int):
+        self.rng = np.random.default_rng(seed)
         self.config = config
         N = int(config.n_dims)
 
@@ -54,9 +55,9 @@ class DES:
             else int(math.ceil(6 + math.ceil(3 * math.sqrt(N))))
         )
         self.budget = int(config.budget) if config.budget is not None else 10000 * N
-        self.max_iter = (
-            int(config.max_iter)
-            if config.max_iter is not None
+        self.log_buffer_size = (
+            int(config.log_buffer_size)
+            if config.log_buffer_size is not None
             else self.budget // (self.population_size + 1)
         )
 
@@ -82,8 +83,6 @@ class DES:
 
         # Random generator. Created once here and reseeded in initialize*(seed),
         # so every run is reproducible and every iteration draws fresh numbers.
-        self.rng = np.random.default_rng()
-
         # Diagnostic logging
         self.log_ft = bool(config.log_ft or config.log_all)
         self.log_value = bool(config.log_value or config.log_all)
@@ -120,7 +119,7 @@ class DES:
         return val
 
     def _make_logs(self):
-        m = self.max_iter
+        m = self.log_buffer_size
         ft_log = np.zeros((m,), self.dtype) if self.log_ft else None
         value_log = np.zeros((m, self.population_size), self.dtype) if self.log_value else None
         mean_log = np.zeros((m,), self.dtype) if self.log_mean else None
@@ -143,7 +142,7 @@ class DES:
             seed=seed,
         )
 
-    def _validate_population(self, population: NDArray):
+    def _validate_population(self, population: NDArray) -> NDArray:
         population = np.asarray(population, dtype=self.dtype)
         expected_shape = (self.population_size, self.n_dims)
         if population.shape != expected_shape:
@@ -159,6 +158,7 @@ class DES:
                 f"lower bound: {self.lower}"
                 f"upper bound: {self.upper}"
             )
+        return population
 
     def initialize(
         self,
@@ -167,7 +167,7 @@ class DES:
         fitness_fn: Callable,
         n_evals: int = 0,
     ) -> DESState:
-        self._validate_population(population)
+        population = self._validate_population(population)
         self.rng = np.random.default_rng(seed)
         fields = self._initial_state_fields(seed)
         fitness, num_evaluated = self._evaluate_population(population, n_evals, fitness_fn)
@@ -201,7 +201,7 @@ class DES:
             fitness=np.full((self.population_size), np.inf, self.dtype),
             best_fitness=np.asarray(np.inf, self.dtype),
             best_individual=np.zeros(self.n_dims, self.dtype),
-            worst_fitness=np.asarray(np.inf, self.dtype),
+            worst_fitness=np.asarray(-np.inf, self.dtype),
             iteration=np.asarray(0, np.int32),
             n_evals=0,
             restarts=np.asarray(0, np.int32),
@@ -223,7 +223,7 @@ class DES:
             return state
 
         # buffer index is iteration - 1, clipped to the buffer size
-        idx = np.minimum(state.iteration, self.max_iter - 1)
+        idx = np.minimum(state.iteration, self.log_buffer_size - 1)
         if self.log_ft:
             assert state.ft_log is not None
             ft_log = state.ft_log.copy()
@@ -379,55 +379,109 @@ class DES:
         return state.population, state
 
     def tell(self, population: NDArray, fitness: NDArray, state: DESState) -> DESState:
-        in_bounds = np.all(
-            (state.population >= self.lower) & (state.population <= self.upper), axis=1
-        )
+        population = np.asarray(population, self.dtype)
         fitness = np.asarray(fitness, self.dtype)
-        # NaN/Inf from the user's fitness would break sorting - replace with max_x
-        masked = np.where(
-            in_bounds, self.constraint_handler._delete_infs_nans(fitness), self.max_x
-        )
-        num_evaled = min(np.sum(in_bounds).astype(np.int32), max(self.budget - state.n_evals, 0))
-        was_evaluated = bool(state.evaluated)
+        budget_left = max(self.budget - state.n_evals, 0)
 
-        if not was_evaluated:
-            # First evaluation (R L213-217): no penalty and no best update,
-            # only worst is initialized from this population.
-            state = dataclasses.replace(
-                state,
-                fitness=masked,
-                worst_fitness=np.max(masked),
-                evaluated=np.asarray(True),
-                n_evals=state.n_evals + num_evaled,
-            )
+        # Mask: infeasible points get max_x (NaN/Inf would break sorting)
+        in_bounds = np.all((population >= self.lower) & (population <= self.upper), axis=1)
+        masked = np.where(in_bounds, self.constraint_handler._delete_infs_nans(fitness), self.max_x)
+        # Temporary count: only feasible points were really evaluated
+        num_evaled = min(int(np.sum(in_bounds)), budget_left)
+
+        # Repair (only if needed) and penalty. Penalty uses worst from BEFORE this
+        # evaluation (R L132); with worst = -inf at start nothing is penalized,
+        # because the initial population is in bounds.
+        if np.all(in_bounds):
+            repaired = population
+            penalized = masked
         else:
-            # Penalty uses worst from BEFORE this evaluation (R L132)
+            repaired = self.constraint_handler.repair(population)
             penalized = self.constraint_handler.penalize(
-                masked, population, state.population_repaired, state.worst_fitness
+                masked, population, repaired, state.worst_fitness
             )
+            # Penalized (repaired) points were not evaluated by the fitness function
+            was_repaired = np.any(population != repaired, axis=1)
+            num_evaled = min(int(np.sum(~was_repaired)), budget_left)
 
-            # Best from the RAW fitness, before penalty (R L326-333).
-            # The stored point is the repaired one - only it is feasible.
-            best_idx = int(np.argmin(masked))
-            best_fitness, best_individual = state.best_fitness, state.best_individual
-            if masked[best_idx] < best_fitness:
-                best_fitness = masked[best_idx]
-                source = state.population if self.lamarckism else state.population_repaired
-                best_individual = source[best_idx]
+        # Best from the RAW fitness, before penalty (R L326-333).
+        # The stored point is the repaired one - only it is feasible.
+        best_idx = int(np.argmin(masked))
+        best_fitness, best_individual = state.best_fitness, state.best_individual
+        if masked[best_idx] < best_fitness:
+            best_fitness = masked[best_idx]
+            best_individual = repaired[best_idx]
 
-            # Worst from the RAW fitness, updated only after the penalty (R L336-339)
-            worst_fitness = np.maximum(state.worst_fitness, np.max(masked))
+        # Worst from the RAW fitness of feasible points (max_x placeholders excluded,
+        # otherwise the next penalty would overflow), updated after the penalty (R L336-339)
+        feasible = np.where(in_bounds, masked, -np.inf)
+        worst_fitness = np.maximum(state.worst_fitness, np.max(feasible))
 
-            state = dataclasses.replace(
-                state,
-                fitness=penalized,
-                best_fitness=best_fitness,
-                best_individual=best_individual,
-                worst_fitness=worst_fitness,
-                n_evals=state.n_evals + num_evaled,
-            )
+        state = dataclasses.replace(
+            state,
+            population=population,
+            population_repaired=repaired,
+            fitness=penalized,
+            best_fitness=best_fitness,
+            best_individual=best_individual,
+            worst_fitness=worst_fitness,
+            n_evals=state.n_evals + num_evaled,
+        )
+        stop = bool(state.best_fitness <= self.stop_fitness)
 
-        stop = was_evaluated & (state.fitness[0] <= self.stop_fitness)
-        state = dataclasses.replace(state, stop_reached=stop)
         state = self._generate_new_population(state)
-        return state
+        return dataclasses.replace(state, evaluated=np.asarray(True), stop_reached=stop)
+
+    def optimize(
+        self, population: NDArray, fitness_fn: Callable, seed: int, max_iter: int | None = None
+    ):
+        state = self.initialize(seed, population, fitness_fn)
+        total_steps_in_restarts = 0
+        initial_fitness_pending = True
+        while not self.stop(state, total_steps_in_restarts, max_iter):
+            if state.stop_reached and (state.n_evals < self.budget):
+                self.rng = np.random.default_rng(seed)
+                best_individual = state.best_individual
+                best_fitness = state.best_fitness
+                restarts = state.restarts
+                n_evals = state.n_evals
+                state = self.initialize(seed, population, fitness_fn)
+                state = dataclasses.replace(
+                    state,
+                    best_individual=best_individual,
+                    best_fitness=best_fitness,
+                    restarts=restarts + 1,
+                    n_evals=n_evals,
+                )
+            population, state = self.ask(state)
+            if state.iteration == 0:
+                fitness = state.fitness
+                if initial_fitness_pending:
+                    state = dataclasses.replace(state, n_evals=0)
+                    initial_fitness_pending = False
+            else:
+                fitness, _ = self._evaluate_population(population, state.n_evals, fitness_fn)
+            state = self.tell(population, fitness, state)
+            total_steps_in_restarts += 1
+        return state.best_fitness, state.best_individual
+
+    def stop(self, state: DESState, total_steps_in_restarts: int, max_iter: int | None = None):
+        return (
+            max_iter is not None and total_steps_in_restarts >= max_iter
+        ) or state.n_evals >= self.budget
+
+
+def create_des_optimizer(
+    n_dims: int,
+    lower_bounds: NDArray,
+    upper_bounds: NDArray,
+    **kwargs,
+) -> DES:
+    """Convenience function creating a DES optimizer."""
+    config = DESConfig(
+        n_dims=n_dims,
+        lower_bounds=lower_bounds,
+        upper_bounds=upper_bounds,
+        **kwargs,
+    )
+    return DES(config)

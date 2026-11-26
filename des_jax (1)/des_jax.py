@@ -30,8 +30,8 @@ due to the name clash with evox.algorithms.DES.
 """
 
 import math
+from collections.abc import Callable
 from functools import partial
-from typing import Callable, Optional, Tuple
 
 import chex
 import jax
@@ -43,25 +43,26 @@ from jax import random
 class DESConfig:
     """DES configuration. Default values (None) are resolved in
     DES.__init__ into plain object attributes (config is not mutated)."""
+
     n_dims: int
     lower_bounds: chex.Array
     upper_bounds: chex.Array
 
-    init_ft: float = 1.0                 # R: initFt (L49)
-    budget: Optional[int] = None         # R: budget (L52), default 10000*N
-    lambda_: Optional[int] = None        # R: lambda (L53), default 4*N
-    mu: Optional[int] = None             # R: mu (L56), default floor(lambda/2)
-    cc: Optional[float] = None           # R: ccum (L61), default mu/(mu+2)
-    cp: Optional[float] = None           # R: cp (L63), default 1/sqrt(N)
-    hist_size: Optional[int] = None      # R: history (L67)
-    path_length: int = 6                 # R: pathLength (L62) - only used for Ft (disabled)
-    max_iter: Optional[int] = None       # R: maxit (L64), size of the log buffers
-    tol: float = 1e-12                   # R: tol (L69)
-    stop_fitness: float = -jnp.inf       # R: stopfitness (L50)
-    lamarckism: bool = False             # R: Lamarckism (L88)
+    init_ft: float = 1.0  # R: initFt (L49)
+    budget: int | None = None  # R: budget (L52), default 10000*N
+    lambda_: int | None = None  # R: lambda (L53), default 4*N
+    mu: int | None = None  # R: mu (L56), default floor(lambda/2)
+    cc: float | None = None  # R: ccum (L61), default mu/(mu+2)
+    cp: float | None = None  # R: cp (L63), default 1/sqrt(N)
+    hist_size: int | None = None  # R: history (L67)
+    path_length: int = 6  # R: pathLength (L62) - only used for Ft (disabled)
+    max_iter: int | None = None  # R: maxit (L64), size of the log buffers
+    tol: float = 1e-12  # R: tol (L69)
+    stop_fitness: float = -jnp.inf  # R: stopfitness (L50)
+    lamarckism: bool = False  # R: Lamarckism (L88)
 
     # R: par (L1) - starting point for newMean (R L215). Default: interval midpoint.
-    init_point: Optional[chex.Array] = None
+    init_point: chex.Array | None = None
 
     # Detection of repaired individuals in the non-Lamarckian penalty (fn_d, R L129).
     # "all" - faithful to R (apply(P!=P_repaired,2,all), probable bug in R),
@@ -80,37 +81,38 @@ class DESConfig:
 @chex.dataclass
 class DESState:
     """DES algorithm state (pytree)."""
-    population: chex.Array            # (N, lambda) - population (may be out of bounds)
-    population_repaired: chex.Array   # (N, lambda) - population after bounce-back (R L305)
-    fitness: chex.Array               # (lambda,) - fitness used for selection (with penalty)
+
+    population: chex.Array  # (N, lambda) - population (may be out of bounds)
+    population_repaired: chex.Array  # (N, lambda) - population after bounce-back (R L305)
+    fitness: chex.Array  # (lambda,) - fitness used for selection (with penalty)
     best_fitness: chex.Array
-    best_individual: chex.Array       # (N,)
-    worst_fitness: chex.Array         # R: worst.fit (L155, L217)
-    new_mean: chex.Array              # R: newMean (L215)
-    old_mean: chex.Array              # R: oldMean (L214)
-    cum_mean: chex.Array              # R: cumMean (L204)
-    pop_mean: chex.Array              # R: popMean (L220, L317)
-    history: chex.Array               # (hist_size, N, mu) - R: history (L198)
-    d_mean: chex.Array                # (N, hist_size) - R: dMean (L180)
-    pc: chex.Array                    # (N, hist_size) - R: pc (L182)
-    ft_history: chex.Array            # (hist_size,) - R: FtHistory (L181)
-    ft: chex.Array                    # R: Ft (L199) - always = initFt (adaptation disabled)
-    hist_head: chex.Array             # history write counter; slot = hist_head % hist_size
+    best_individual: chex.Array  # (N,)
+    worst_fitness: chex.Array  # R: worst.fit (L155, L217)
+    new_mean: chex.Array  # R: newMean (L215)
+    old_mean: chex.Array  # R: oldMean (L214)
+    cum_mean: chex.Array  # R: cumMean (L204)
+    pop_mean: chex.Array  # R: popMean (L220, L317)
+    history: chex.Array  # (hist_size, N, mu) - R: history (L198)
+    d_mean: chex.Array  # (N, hist_size) - R: dMean (L180)
+    pc: chex.Array  # (N, hist_size) - R: pc (L182)
+    ft_history: chex.Array  # (hist_size,) - R: FtHistory (L181)
+    ft: chex.Array  # R: Ft (L199) - always = initFt (adaptation disabled)
+    hist_head: chex.Array  # history write counter; slot = hist_head % hist_size
     iteration: chex.Array
-    n_evals: chex.Array               # R: counteval (L70)
-    restarts: chex.Array              # R: restart.number (L186)
-    evaluated: chex.Array             # whether the current population already has fitness (ask/tell)
-    stop_reached: chex.Array          # R: "Stop fitness reached." (L362-364)
-    counter_repaired: chex.Array      # R: counterRepaired (L230, L307-311)
-    diffs: chex.Array                 # (N, lambda) - last diffs (diagnostics/tests)
+    n_evals: chex.Array  # R: counteval (L70)
+    restarts: chex.Array  # R: restart.number (L186)
+    evaluated: chex.Array  # whether the current population already has fitness (ask/tell)
+    stop_reached: chex.Array  # R: "Stop fitness reached." (L362-364)
+    counter_repaired: chex.Array  # R: counterRepaired (L230, L307-311)
+    diffs: chex.Array  # (N, lambda) - last diffs (diagnostics/tests)
     key: chex.PRNGKey
 
-    # Diagnostic logs: preallocated fixed-size buffers (max_iter) - C1
-    ft_log: Optional[chex.Array] = None        # (max_iter,)
-    value_log: Optional[chex.Array] = None     # (max_iter, lambda)
-    mean_log: Optional[chex.Array] = None      # (max_iter,)
-    best_val_log: Optional[chex.Array] = None  # (max_iter,)
-    worst_val_log: Optional[chex.Array] = None # (max_iter,)
+    # Diagnostic logs: preallocated fixed-size buffers (log_buf_size) - C1
+    ft_log: chex.Array | None = None  # (log_buf_size,)
+    value_log: chex.Array | None = None  # (log_buf_size, lambda)
+    mean_log: chex.Array | None = None  # (log_buf_size,)
+    best_val_log: chex.Array | None = None  # (log_buf_size,)
+    worst_val_log: chex.Array | None = None  # (log_buf_size,)
 
 
 class DES:
@@ -135,11 +137,17 @@ class DES:
         self.mu = int(config.mu) if config.mu is not None else self.lambda_ // 2
         self.cc = float(config.cc) if config.cc is not None else self.mu / (self.mu + 2)
         self.cp = float(config.cp) if config.cp is not None else 1.0 / math.sqrt(N)
-        self.hist_size = (int(config.hist_size) if config.hist_size is not None
-                          else int(math.ceil(6 + math.ceil(3 * math.sqrt(N)))))
+        self.hist_size = (
+            int(config.hist_size)
+            if config.hist_size is not None
+            else int(math.ceil(6 + math.ceil(3 * math.sqrt(N))))
+        )
         self.budget = int(config.budget) if config.budget is not None else 10000 * N
-        self.max_iter = (int(config.max_iter) if config.max_iter is not None
-                         else self.budget // (self.lambda_ + 1))
+        self.log_buf_size = (
+            int(config.max_iter)
+            if config.max_iter is not None
+            else self.budget // (self.lambda_ + 1)
+        )
         self.init_ft = float(config.init_ft)
         self.tol = float(config.tol)
         self.stop_fitness = float(config.stop_fitness)
@@ -170,7 +178,9 @@ class DES:
         # NOTE: without jax_enable_x64, float32 gamma overflows for roughly
         # 72 <= N <= 100 (chi_n becomes inf/nan) - x64 recommended.
         if N <= 100:
-            self.chi_n = jnp.sqrt(2) * jax.scipy.special.gamma((N + 1) / 2) / jax.scipy.special.gamma(N / 2)
+            self.chi_n = (
+                jnp.sqrt(2) * jax.scipy.special.gamma((N + 1) / 2) / jax.scipy.special.gamma(N / 2)
+            )
         else:
             self.chi_n = jnp.sqrt(N)
         self.hist_norm = 1.0 / math.sqrt(2.0)  # R L229
@@ -205,10 +215,8 @@ class DES:
         span = self.upper - self.lower
 
         def one_pass(v):
-            v = jnp.where(v < self.lower,
-                          self.lower + jnp.abs(self.lower - v) % span, v)
-            v = jnp.where(v > self.upper,
-                          self.upper - jnp.abs(self.upper - v) % span, v)
+            v = jnp.where(v < self.lower, self.lower + jnp.abs(self.lower - v) % span, v)
+            v = jnp.where(v > self.upper, self.upper - jnp.abs(self.upper - v) % span, v)
             return v
 
         x = self._delete_infs_nans(x)
@@ -223,7 +231,7 @@ class DES:
 
     def _eval_population_fnl(
         self, population: chex.Array, n_evals: chex.Array, fitness_fn: Callable
-    ) -> Tuple[chex.Array, chex.Array]:
+    ) -> tuple[chex.Array, chex.Array]:
         """fn_l + fn_ for a matrix (R L91-121).
 
         The UNREPAIRED population is evaluated (S1). Out-of-bounds points
@@ -246,7 +254,7 @@ class DES:
 
     def _eval_single_fnl(
         self, x: chex.Array, n_evals: chex.Array, fitness_fn: Callable
-    ) -> Tuple[chex.Array, chex.Array]:
+    ) -> tuple[chex.Array, chex.Array]:
         """fn_l for a single point (R L115-120) + fn_ (R L91-98)."""
         in_bounds = jnp.all((x >= self.lower) & (x <= self.upper))
         do_eval = in_bounds & (n_evals < self.budget)
@@ -259,8 +267,8 @@ class DES:
     # ------------------------------------------------------------------
 
     def _make_logs(self):
-        """Preallocated log buffers of fixed size max_iter (C1)."""
-        m = self.max_iter
+        """Preallocated log buffers of fixed size log_buf_size (C1)."""
+        m = self.log_buf_size
         ft_log = jnp.zeros((m,), self.dtype) if self.log_ft else None
         value_log = jnp.zeros((m, self.lambda_), self.dtype) if self.log_value else None
         mean_log = jnp.zeros((m,), self.dtype) if self.log_mean else None
@@ -274,7 +282,9 @@ class DES:
         key, pop_key = random.split(key)
         # R L202: population <- replicate(lambda, runif(N, 0.8*lower, 0.8*upper))
         population = random.uniform(
-            pop_key, shape=(N, lam), dtype=self.dtype,
+            pop_key,
+            shape=(N, lam),
+            dtype=self.dtype,
             minval=0.8 * self.lower[:, None],
             maxval=0.8 * self.upper[:, None],
         )
@@ -287,8 +297,8 @@ class DES:
         fields = dict(
             population=population,
             population_repaired=population_repaired,
-            new_mean=self.init_point,              # R L215: newMean <- par
-            old_mean=jnp.zeros(N, self.dtype),     # R L214: oldMean <- numeric(N)
+            new_mean=self.init_point,  # R L215: newMean <- par
+            old_mean=jnp.zeros(N, self.dtype),  # R L214: oldMean <- numeric(N)
             cum_mean=(self.upper + self.lower) / 2,  # R L204
             pop_mean=pop_mean,
             history=jnp.zeros((hs, N, mu), self.dtype),
@@ -330,8 +340,11 @@ class DES:
             restarts=jnp.asarray(0, jnp.int32),
             evaluated=jnp.asarray(True),
             stop_reached=jnp.asarray(False),
-            ft_log=ft_log, value_log=value_log, mean_log=mean_log,
-            best_val_log=best_val_log, worst_val_log=worst_val_log,
+            ft_log=ft_log,
+            value_log=value_log,
+            mean_log=mean_log,
+            best_val_log=best_val_log,
+            worst_val_log=worst_val_log,
             **fields,
         )
 
@@ -350,8 +363,11 @@ class DES:
             restarts=jnp.asarray(0, jnp.int32),
             evaluated=jnp.asarray(False),
             stop_reached=jnp.asarray(False),
-            ft_log=ft_log, value_log=value_log, mean_log=mean_log,
-            best_val_log=best_val_log, worst_val_log=worst_val_log,
+            ft_log=ft_log,
+            value_log=value_log,
+            mean_log=mean_log,
+            best_val_log=best_val_log,
+            worst_val_log=worst_val_log,
             **fields,
         )
 
@@ -365,36 +381,52 @@ class DES:
         Note (faithful to R): log.mean evaluates the repaired newMean via fn_l,
         which increases counteval (R L243).
         """
-        if not (self.log_ft or self.log_value or self.log_mean
-                or self.log_best_val or self.log_worst_val):
+        if not (
+            self.log_ft
+            or self.log_value
+            or self.log_mean
+            or self.log_best_val
+            or self.log_worst_val
+        ):
             return state
         # buffer index: iteration-1; clipped to the buffer size
-        idx = jnp.minimum(state.iteration, self.max_iter - 1)
+        idx = jnp.minimum(state.iteration, self.log_buf_size - 1)
         if self.log_ft:
             state = state.replace(ft_log=state.ft_log.at[idx].set(state.ft))
         if self.log_value:
-            state = state.replace(
-                value_log=state.value_log.at[idx].set(state.fitness))
+            state = state.replace(value_log=state.value_log.at[idx].set(state.fitness))
         if self.log_mean:
             # R L243: fn_l(bounceBackBoundary2(newMean))
             val, dn = self._eval_single_fnl(
-                self.bounce_back_boundary(state.new_mean), state.n_evals, fitness_fn)
-            state = state.replace(mean_log=state.mean_log.at[idx].set(val),
-                                  n_evals=state.n_evals + dn)
+                self.bounce_back_boundary(state.new_mean), state.n_evals, fitness_fn
+            )
+            state = state.replace(
+                mean_log=state.mean_log.at[idx].set(val), n_evals=state.n_evals + dn
+            )
         if self.log_best_val:
             # R L246: min(previous minimum, min(fitness))
-            prev = jnp.where(idx > 0, state.best_val_log[jnp.maximum(idx - 1, 0)],
-                             jnp.asarray(jnp.inf, self.dtype))
+            prev = jnp.where(
+                idx > 0,
+                state.best_val_log[jnp.maximum(idx - 1, 0)],
+                jnp.asarray(jnp.inf, self.dtype),
+            )
             state = state.replace(
                 best_val_log=state.best_val_log.at[idx].set(
-                    jnp.minimum(prev, jnp.min(state.fitness))))
+                    jnp.minimum(prev, jnp.min(state.fitness))
+                )
+            )
         if self.log_worst_val:
             # R L247: max(previous maximum, max(fitness))
-            prev = jnp.where(idx > 0, state.worst_val_log[jnp.maximum(idx - 1, 0)],
-                             jnp.asarray(-jnp.inf, self.dtype))
+            prev = jnp.where(
+                idx > 0,
+                state.worst_val_log[jnp.maximum(idx - 1, 0)],
+                jnp.asarray(-jnp.inf, self.dtype),
+            )
             state = state.replace(
                 worst_val_log=state.worst_val_log.at[idx].set(
-                    jnp.maximum(prev, jnp.max(state.fitness))))
+                    jnp.maximum(prev, jnp.max(state.fitness))
+                )
+            )
         return state
 
     # ------------------------------------------------------------------
@@ -407,8 +439,8 @@ class DES:
         N, lam, mu, hs = self.n_dims, self.lambda_, self.mu, self.hist_size
         dtype = self.dtype
 
-        iteration = state.iteration + 1                     # R L234
-        head = state.hist_head % hs                         # R L235 (0-based)
+        iteration = state.iteration + 1  # R L234
+        head = state.hist_head % hs  # R L235 (0-based)
 
         # Selection of mu best (R L251-252)
         selection = jnp.argsort(state.fitness)[:mu]
@@ -424,7 +456,7 @@ class DES:
         # dMean (R L263-264)
         d_mean = state.d_mean.at[:, head].set((new_mean - state.pop_mean) / state.ft)
 
-        step_vec = (new_mean - old_mean) / state.ft         # R L266
+        step_vec = (new_mean - old_mean) / state.ft  # R L266
 
         # FtHistory (R L269); Ft adaptation disabled as in R (L271-273)
         ft_history = state.ft_history.at[head].set(state.ft)
@@ -435,9 +467,9 @@ class DES:
         pc = state.pc.at[:, head].set(pc_entry)
 
         # Sampling from history (R L282-287)
-        limit = jnp.minimum(iteration, hs)                  # R L282
+        limit = jnp.minimum(iteration, hs)  # R L282
         key, k1, k2, k3, k4, k5, k6, k7 = random.split(state.key, 8)
-        history_sample = random.randint(k1, (lam,), 0, limit)   # R L283
+        history_sample = random.randint(k1, (lam,), 0, limit)  # R L283
         history_sample2 = random.randint(k2, (lam,), 0, limit)  # R L284
         # C2: vectorized sampleFromHistory - a single randint with shape=(lambda,)
         # QUIRK (R L286-287): x1sample and x2sample drawn relative to historySample
@@ -446,33 +478,35 @@ class DES:
         x2sample = random.randint(k4, (lam,), 0, mu)
 
         # Diffs (R L290-296)
-        x1 = history[history_sample, :, x1sample]           # (lambda, N)
-        x2 = history[history_sample, :, x2sample]           # (lambda, N)
-        dm = d_mean[:, history_sample]                      # (N, lambda)
+        x1 = history[history_sample, :, x1sample]  # (lambda, N)
+        x2 = history[history_sample, :, x2sample]  # (lambda, N)
+        dm = d_mean[:, history_sample]  # (N, lambda)
         # QUIRK (R L294): pc indexed by historySample2
-        pcv = pc[:, history_sample2]                        # (N, lambda)
+        pcv = pc[:, history_sample2]  # (N, lambda)
         # K1: per-individual noise from subkeys (instead of fixed PRNGKey(0/1))
         noise1 = random.normal(k5, (lam,), dtype)
         noise2 = random.normal(k6, (lam,), dtype)
-        diffs = (math.sqrt(self.cc) * ((x1 - x2).T + noise1[None, :] * dm)
-                 + math.sqrt(1 - self.cc) * noise2[None, :] * pcv)
+        diffs = (
+            math.sqrt(self.cc) * ((x1 - x2).T + noise1[None, :] * dm)
+            + math.sqrt(1 - self.cc) * noise2[None, :] * pcv
+        )
 
         # New population (R L299)
-        noise = random.normal(k7, (N, lam), dtype)          # rnorm(diffs)
-        tol_factor = self.tol * (1.0 - 2.0 / N ** 2) ** (iteration / 2.0)
-        population = (new_mean[:, None] + state.ft * diffs
-                      + tol_factor * noise / self.chi_n)
-        population = self._delete_infs_nans(population)     # R L300 (S6)
+        noise = random.normal(k7, (N, lam), dtype)  # rnorm(diffs)
+        tol_factor = self.tol * (1.0 - 2.0 / N**2) ** (iteration / 2.0)
+        population = new_mean[:, None] + state.ft * diffs + tol_factor * noise / self.chi_n
+        population = self._delete_infs_nans(population)  # R L300 (S6)
 
         # Repair of out-of-bounds points (R L304-305)
         population_repaired = self._bounce_back_pop(population)
 
         # R L307-311: counter of repaired individuals
-        counter_repaired = jnp.sum(
-            jnp.any(population != population_repaired, axis=0)).astype(jnp.int32)
+        counter_repaired = jnp.sum(jnp.any(population != population_repaired, axis=0)).astype(
+            jnp.int32
+        )
 
         if self.lamarckism:
-            population = population_repaired                # R L313-315
+            population = population_repaired  # R L313-315
 
         # R L317: popMean of the new population
         pop_mean = population @ self.weights_pop
@@ -511,10 +545,11 @@ class DES:
             else:
                 # repaired_detect_mode == "any"
                 repaired_ind = jnp.any(changed, axis=0)
-            vec_dist = jnp.sum((state.population - state.population_repaired) ** 2,
-                               axis=0)                       # R L131
+            vec_dist = jnp.sum(
+                (state.population - state.population_repaired) ** 2, axis=0
+            )  # R L131
             pen = jnp.where(repaired_ind, state.worst_fitness + vec_dist, raw)  # R L132
-            pen = self._delete_infs_nans(pen)               # R L133
+            pen = self._delete_infs_nans(pen)  # R L133
         else:
             pen = raw
 
@@ -522,7 +557,7 @@ class DES:
         wb = jnp.argmin(raw)
         improved = raw[wb] < state.best_fitness
         if self.lamarckism:
-            best_candidate = state.population[:, wb]        # R L330
+            best_candidate = state.population[:, wb]  # R L330
         else:
             best_candidate = state.population_repaired[:, wb]  # R L332
         best_fitness = jnp.where(improved, raw[wb], state.best_fitness)
@@ -547,15 +582,13 @@ class DES:
         """Evaluation of the repaired cumMean and best update (R L348-355)."""
         cum_mean = self._cum_update(state)
         cum_mean_repaired = self.bounce_back_boundary(cum_mean)  # R L349
-        fn_cum, dn = self._eval_single_fnl(
-            cum_mean_repaired, state.n_evals, fitness_fn)        # R L351
-        improved = fn_cum < state.best_fitness                   # R L352
+        fn_cum, dn = self._eval_single_fnl(cum_mean_repaired, state.n_evals, fitness_fn)  # R L351
+        improved = fn_cum < state.best_fitness  # R L352
         return state.replace(
             cum_mean=cum_mean,
             n_evals=state.n_evals + dn,
             best_fitness=jnp.where(improved, fn_cum, state.best_fitness),
-            best_individual=jnp.where(improved, cum_mean_repaired,
-                                      state.best_individual),    # R L354
+            best_individual=jnp.where(improved, cum_mean_repaired, state.best_individual),  # R L354
         )
 
     # ------------------------------------------------------------------
@@ -565,13 +598,14 @@ class DES:
     @partial(jax.jit, static_argnums=(0, 2))
     def step(self, state: DESState, fitness_fn: Callable) -> DESState:
         """Full DES iteration. fitness_fn is a static jit argument (K2)."""
-        state = self._update_logs(state, fitness_fn)             # R L241-248
-        state = self._generate(state)                            # R L250-317
+        state = self._update_logs(state, fitness_fn)  # R L241-248
+        state = self._generate(state)  # R L250-317
         raw_fitness, n_new = self._eval_population_fnl(
-            state.population, state.n_evals, fitness_fn)         # R L320
+            state.population, state.n_evals, fitness_fn
+        )  # R L320
         state = state.replace(n_evals=state.n_evals + n_new)
-        state = self._process_eval(state, raw_fitness)           # R L321-344
-        state = self._cummean_eval(state, fitness_fn)            # R L348-355
+        state = self._process_eval(state, raw_fitness)  # R L321-344
+        state = self._cummean_eval(state, fitness_fn)  # R L348-355
         # QUIRK (R L362): stopfitness checked on fitness[1] - the FIRST
         # individual of the population (fitness with penalty in non-Lamarckian mode).
         stop = state.fitness[0] <= self.stop_fitness
@@ -581,7 +615,7 @@ class DES:
     # Ask/tell interface (K3)
     # ------------------------------------------------------------------
 
-    def ask(self, state: DESState) -> Tuple[chex.Array, DESState]:
+    def ask(self, state: DESState) -> tuple[chex.Array, DESState]:
         """Returns the population for external evaluation, shape (N, lambda).
 
         In non-Lamarckian mode these are RAW points (may be out of bounds);
@@ -605,19 +639,20 @@ class DES:
         """
         fitness = jnp.asarray(fitness, self.dtype)
         in_bounds = jnp.all(
-            (state.population >= self.lower[:, None])
-            & (state.population <= self.upper[:, None]), axis=0)
+            (state.population >= self.lower[:, None]) & (state.population <= self.upper[:, None]),
+            axis=0,
+        )
         masked = jnp.where(in_bounds, self._delete_infs_nans(fitness), self.xmax)
-        n_new = jnp.minimum(jnp.sum(in_bounds).astype(jnp.int32),
-                            jnp.maximum(self.budget - state.n_evals, 0))
+        n_new = jnp.minimum(
+            jnp.sum(in_bounds).astype(jnp.int32), jnp.maximum(self.budget - state.n_evals, 0)
+        )
         was_evaluated = state.evaluated
         state = state.replace(fitness=masked, n_evals=state.n_evals + n_new)
 
         def first_eval(s):
             # R L213-217: first evaluation - worst.fit <- max(fitness),
             # QUIRK: no penalty and no best update.
-            return s.replace(worst_fitness=jnp.max(masked),
-                             evaluated=jnp.asarray(True))
+            return s.replace(worst_fitness=jnp.max(masked), evaluated=jnp.asarray(True))
 
         def later_eval(s):
             return self._process_eval(s, masked)
@@ -638,8 +673,8 @@ class DES:
         self,
         fitness_fn: Callable,
         key: chex.PRNGKey,
-        max_iter: Optional[int] = None,
-    ) -> Tuple[chex.Array, chex.Array, DESState]:
+        max_iter: int | None = None,
+    ) -> tuple[chex.Array, chex.Array, DESState]:
         """Full optimization: restart loop while(counteval<budget) (R L188).
 
         QUIRK (R L362-364): upon reaching stopfitness only the inner loop is
@@ -657,12 +692,12 @@ class DES:
             (best_individual, best_fitness, final_state)
         """
         state = self.initialize(key, fitness_fn)
-        total_steps = 0
+        total_steps_across_restarts = 0
         while int(state.n_evals) < self.budget:
-            if max_iter is not None and total_steps >= max_iter:
+            if max_iter is not None and total_steps_across_restarts >= max_iter:
                 break
             state = self.step(state, fitness_fn)
-            total_steps += 1
+            total_steps_across_restarts += 1
             if bool(state.stop_reached) and int(state.n_evals) < self.budget:
                 # Restart (R L188-230): everything reset except the global best
                 best_f = state.best_fitness
