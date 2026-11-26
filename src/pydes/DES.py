@@ -33,10 +33,20 @@ class DES:
             if config.selection_size is not None
             else self.population_size // 2
         )
-        self.shift_learning_rate = (
-            float(config.shift_learning_rate)
-            if config.shift_learning_rate is not None
-            else 4.0 / (N + 4)
+        # c_c, c_d, ε, c_ε from Fig. 4 of the DES paper (defaults as in DES.R)
+        self.path_learning_rate = (
+            float(config.path_learning_rate)
+            if config.path_learning_rate is not None
+            else 1.0 / math.sqrt(N)
+        )
+        self.diff_weight = (
+            float(config.diff_weight)
+            if config.diff_weight is not None
+            else self.selection_size / (self.selection_size + 2)
+        )
+        self.epsilon = float(config.epsilon)
+        self.epsilon_decay = (
+            float(config.epsilon_decay) if config.epsilon_decay is not None else 2.0 / N**2
         )
         self.history_size = (
             int(config.history_size)
@@ -51,7 +61,6 @@ class DES:
         )
 
         self.initial_ft = float(config.initial_ft)
-        self.tol = float(config.tol)
         self.stop_fitness = float(config.stop_fitness)
         self.lamarckism = bool(config.lamarckism)
         self.bchm_config = config.bchm_config
@@ -71,8 +80,6 @@ class DES:
         else:
             self.init_point = (self.upper + self.lower) / 2
 
-        ## do we need cc and cp in canonical implementation?
-
         # Random generator. Created once here and reseeded in initialize*(seed),
         # so every run is reproducible and every iteration draws fresh numbers.
         self.rng = np.random.default_rng()
@@ -91,12 +98,14 @@ class DES:
     ) -> tuple[NDArray, int]:
         in_bounds = ~self.constraint_handler._infeasible_mask(population)
         budget_left = self.budget - n_evals
-        col_idx = np.arange(population.shape[1])
-        eval_mask = in_bounds & (col_idx < budget_left)
+        # individuals are rows: (lambda, N); only the first budget_left rows can be evaluated
+        row_idx = np.arange(population.shape[0])
+        eval_mask = in_bounds & (row_idx < budget_left)
 
         fitness = np.full(population.shape[0], self.max_x, dtype=population.dtype)
         if np.any(eval_mask):
-            # apply_along_axis fails on 0 columns - hence the guard
+            # axis=1 -> fitness_fn receives each row (one individual, shape (N,))
+            # apply_along_axis fails on 0 rows - hence the guard
             fitness[eval_mask] = np.apply_along_axis(fitness_fn, 1, population[eval_mask])
 
         num_evaled = int(np.sum(eval_mask))
@@ -107,7 +116,6 @@ class DES:
     ) -> tuple[NDArray, NDArray]:
         in_bounds = np.all((specimen >= self.lower) & (specimen <= self.upper))
         do_eval = in_bounds & (n_evals < self.budget)
-        val = fitness_fn(specimen)
         val = fitness_fn(specimen) if do_eval else self.max_x
         return val
 
@@ -125,7 +133,8 @@ class DES:
             new_mean=self.init_point,
             cum_mean=(self.upper + self.lower) / 2,
             history=np.zeros((self.history_size, self.selection_size, self.n_dims), self.dtype),
-            shift=np.zeros(self.n_dims, self.dtype),  # Δ(0) = 0
+            shift_history=np.zeros((self.history_size, self.n_dims), self.dtype),
+            path_history=np.zeros((self.history_size, self.n_dims), self.dtype),
             ft_history=np.zeros(self.history_size, self.dtype),
             ft=np.asarray(self.initial_ft, self.dtype),
             hist_head=np.asarray(0, np.int32),
@@ -134,13 +143,7 @@ class DES:
             seed=seed,
         )
 
-    def initialize(
-        self,
-        seed: int,
-        population: NDArray,
-        fitness_fn: Callable,
-        n_evals: int = 0,
-    ) -> DESState:
+    def _validate_population(self, population: NDArray):
         population = np.asarray(population, dtype=self.dtype)
         expected_shape = (self.population_size, self.n_dims)
         if population.shape != expected_shape:
@@ -149,23 +152,34 @@ class DES:
                 f"got {population.shape}"
             )
 
-        asrt = np.all(population >= self.lower and population <= self.upper)
-        if not asrt:
+        population_in_bounds = np.all((population >= self.lower) & (population <= self.upper))
+        if not population_in_bounds:
             raise ValueError(
                 "provided initial population is out of bounds"
                 f"lower bound: {self.lower}"
                 f"upper bound: {self.upper}"
             )
 
+    def initialize(
+        self,
+        seed: int,
+        population: NDArray,
+        fitness_fn: Callable,
+        n_evals: int = 0,
+    ) -> DESState:
+        self._validate_population(population)
         self.rng = np.random.default_rng(seed)
         fields = self._initial_state_fields(seed)
         fitness, num_evaluated = self._evaluate_population(population, n_evals, fitness_fn)
         n_evals += num_evaluated
         ft_log, value_log, mean_log, best_val_log, worst_val_log = self._make_logs()
         return DESState(
+            population=population,
+            population_repaired=population,  # validated above: already in bounds
             fitness=fitness,
             best_fitness=np.asarray(np.inf, self.dtype),
             best_individual=np.zeros(self.n_dims, self.dtype),
+            worst_fitness=np.max(fitness),
             iteration=np.asarray(0, np.int32),
             n_evals=n_evals,
             restarts=np.asarray(0, np.int32),
@@ -224,7 +238,7 @@ class DES:
 
         if self.log_mean:
             val, num_evaluated = self._evaluate_single_specimen(
-                self.constraint_handler.bounce_back_boundary(state.new_mean, state.fitness),
+                self.constraint_handler.repair(state.new_mean),
                 state.n_evals,
                 fitness_fn,
             )
@@ -237,20 +251,14 @@ class DES:
 
         if self.log_best_val:
             assert state.best_val_log is not None
-            prev = np.where(
-                idx > 0, state.best_val_log[np.maximum(idx - 1, 0)], np.asarray(np.inf, self.dtype)
-            )
+            prev = state.best_val_log[idx - 1] if idx > 0 else np.inf
             best_val_log = state.best_val_log.copy()
             best_val_log[idx] = np.minimum(prev, np.min(state.fitness))
             state = dataclasses.replace(state, best_val_log=best_val_log)
 
         if self.log_worst_val:
             assert state.worst_val_log is not None
-            prev = np.where(
-                idx > 0,
-                state.worst_val_log[np.maximum(idx - 1, 0)],
-                np.asarray(-np.inf, self.dtype),
-            )
+            prev = state.worst_val_log[idx - 1] if idx > 0 else np.inf
             worst_val_log = state.worst_val_log.copy()
             worst_val_log[idx] = np.maximum(prev, np.max(state.fitness))
             state = dataclasses.replace(state, worst_val_log=worst_val_log)
@@ -259,71 +267,112 @@ class DES:
 
     def _generate_new_population(self, state: DESState) -> DESState:
         # Where should Ft adaptaion happen?
-        
-        iteration = state.iteration + 1
-        head = state.hist_head % self.history_size
 
-        # Selection
-        selection = np.argsort(state.fitness)[: self.selection_size]
+        mu, lam, H = self.selection_size, self.population_size, self.history_size
+        cc, cd = self.path_learning_rate, self.diff_weight
+
+        iteration = state.iteration + 1  # t
+        head = state.hist_head % H
+
+        # Selection of the mu best points x^(t)
+        selection = np.argsort(state.fitness)[:mu]
         selected_points = state.population[selection]
 
         # Write to the history buffer
         history = state.history.copy()
+        # Watch out in out Ft adaptation, this is a compromise
+        # It has to be tested because we may want to remove it
         history[head] = selected_points / state.ft
 
-        # Calculate selection mean s(t)
+        # m(t+1) - unweighted mean of the mu best (Fig. 4, line 6)
+        old_mean = state.new_mean
         new_mean = np.mean(selected_points, axis=0)
 
-        # Shift: Δ(t+1) = (1 - c) * Δ(t) + c * (s(t) - m(t))
-        c = self.shift_learning_rate
-        shift = (1 - c) * state.shift + c * (new_mean - state.pop_mean)
+        # Δ(t) = m(t+1) - m(t) (line 7)
+        # Watch out here too
+        shift = (new_mean - old_mean) / state.ft
+        shift_history = state.shift_history.copy()
+        shift_history[head] = shift
 
-        # FtHistory, definitelly before this step, we don't want to save the old ft twice
+        # Evolution path p(t) (lines 8-12); previous path sits in the previous slot
+        path_history = state.path_history.copy()
+        if iteration == 1:
+            path_history[head] = shift
+        else:
+            prev_path = state.path_history[(head - 1) % H]
+            path_history[head] = (1 - cc) * prev_path + math.sqrt(mu * cc * (2 - cc)) * shift
+
         ft_history = state.ft_history.copy()
         ft_history[head] = state.ft
-        
-        # Skip the evolution path as it is not included in the canonical version
-        
-        # Sampling from history
-        limit = np.minimum(iteration, self.history_size)
-        rng = self.rng
-        history_sample = rng.integers(0, limit, size=self.population_size)
-        x1sample = rng.integers(0, self.selection_size, size=self.population_size)
-        x2sample = rng.integers(0, self.selection_size, size=self.population_size)
-        shift_noise = rng.standard_normal(self.population_size)  # N(0,1) per individual
-        noise = rng.standard_normal((self.population_size, self.n_dims))  # ε·N(0,I) term
 
-        # Differences
-        x1 = history[history_sample, x1sample]
-        x2 = history[history_sample, x2sample]
-        # TODO: δ scaling of the shift term (from the paper) - for now δ = 1
-        diffs = state.ft * (x1 - x2) + shift_noise[:, None] * shift
-        population = new_mean + diffs + noise
+        # Sampling from history (lines 14-15): τ1, τ2, τ3 independent.
+        # As in DES.R, the slot written in this iteration can also be drawn.
+        limit = min(int(iteration), H)
+        rng = self.rng
+        tau1 = rng.integers(0, limit, size=lam)  # x^(t-τ1)
+        tau2 = rng.integers(0, limit, size=lam)  # Δ^(t-τ2)
+        tau3 = rng.integers(0, limit, size=lam)  # p^(t-τ3)
+        j = rng.integers(0, mu, size=lam)
+        k = rng.integers(0, mu, size=lam)
+        shift_noise = rng.standard_normal(lam)  # N(0,1) per individual
+        path_noise = rng.standard_normal(lam)  # N(0,1) per individual
+        noise = rng.standard_normal((lam, self.n_dims))  # N(0, I)
+
+        # Difference vectors d (lines 16-18)
+        diffs = (
+            math.sqrt(cd / 2) * (history[tau1, j] - history[tau1, k])
+            + math.sqrt(cd) * shift_noise[:, None] * shift_history[tau2]
+            + math.sqrt(1 - cd) * path_noise[:, None] * path_history[tau3]
+        )
+
+        # New population (lines 19-20)
+        epsilon_t = self.epsilon * (1 - self.epsilon_decay) ** (iteration / 2)
+        population = new_mean + state.ft * diffs + epsilon_t * noise
+
         # we really need a handle method that will do it automatically
         repaired_population = self.constraint_handler.repair(population)
-        
-        counter_repaired = np.sum(np.any(population != repaired_population), axis=1).astype(np.int32)
-        
+
+        counter_repaired = np.sum(np.any(population != repaired_population, axis=1)).astype(
+            np.int32
+        )
+
         if self.lamarckism:
             population = repaired_population
-            
-        pop_mean = np.mean(population)
-        
-        return dataclasses.replace(state,
+
+        return dataclasses.replace(
+            state,
             population=population,
             population_repaired=repaired_population,
             new_mean=new_mean,
-            pop_mean=pop_mean,
             history=history,
+            shift_history=shift_history,
+            path_history=path_history,
             ft_history=ft_history,
             hist_head=state.hist_head + 1,
             iteration=iteration,
             counter_repaired=counter_repaired,
             diffs=diffs,
         )
-    
+
     # Penalize should take a DES-state and penalize the repaired population
-    
-    
-            
+    def step(self, state: DESState, fitness_fn: Callable) -> DESState:
+        state = self._update_logs(state, fitness_fn)
+        state = self._generate_new_population(state)
+        raw_fitness, num_evaluated = self._evaluate_population(state.population, state.n_evals, fitness_fn)
+        repaired_population = self.constraint_handler.repair(state.population)
         
+        penalty = self.constraint_handler.penalize(raw_fitness, state.population, repaired_population, state.worst_fitness)
+        worst_fitness = max(state.worst_fitness, max(penalty))
+        dataclasses.replace(state, worst_fitness=worst_fitness, n_evals=state.n_evals + num_evaluated)
+        stop = (state.n_evals + num_evaluated) < self.budget and state.fitness[0] <= self.stop_fitness
+        return dataclasses.replace(state, stop=stop)
+    
+    def ask(self, state: DESState) -> tuple[NDArray, DESState]:
+        return state.population, state
+    
+    def tell(self, population: NDArray, fitness: NDArray, state: DESState) -> DESState:
+        self._validate_population(population)
+        self._update_logs(state)
+        self._generate_new_population(state)
+        
+    

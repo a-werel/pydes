@@ -58,7 +58,7 @@ class ConstraintHandler:
             fitness: (lambda,) - population fitness values.
 
         Returns:
-            (N, lambda) - repaired population.
+            (lambda, N) - repaired population.
         """
         lower = self.lower
         upper = self.upper
