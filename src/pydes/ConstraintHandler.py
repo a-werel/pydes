@@ -1,7 +1,10 @@
+import dataclasses
+
 import numpy as np
 from numpy.typing import NDArray
 
 from pydes.ConstraintHandlerConfig import ConstraintHandlerConfig
+from pydes.DESState import DESState
 
 
 class ConstraintHandler:
@@ -12,6 +15,8 @@ class ConstraintHandler:
         upper_bounds: NDArray,
         population_size: int,
         selection_size: int,
+        max_x: float | None = None,
+        lamarckism: bool = False,
     ):
         self.config = config
 
@@ -30,6 +35,10 @@ class ConstraintHandler:
             raise ValueError("lower < upper is required in every dimension")
         self.span = self.upper - self.lower
 
+        # Value used in place of NaN/Inf and as fitness of non-evaluated points
+        self.max_x = float(max_x) if max_x is not None else float(np.finfo(np.float32).max)
+        self.lamarckism = bool(lamarckism)
+
         # Method and its parameters
         self.method = config.method
         self.reflection_mode = config.reflection_mode
@@ -37,35 +46,76 @@ class ConstraintHandler:
         self.reinit_scope = config.reinit_scope
         self.max_attempts = int(config.max_attempts)
         self.fallback = config.fallback
+        if config.repaired_detect_mode not in ("any", "all"):
+            raise ValueError("repaired_detect_mode must be 'any' or 'all'")
         self.repaired_detect_mode = config.repaired_detect_mode
         self.penalty_coef = float(config.penalty_coef)
         self.repair_lt_half = bool(config.repair_lt_half)
 
     def _delete_infs_nans(self, x: NDArray) -> NDArray:
-        return np.where(np.isnan(x) | np.isinf(x), np.finfo(np.float32).max, x)
+        return np.where(np.isnan(x) | np.isinf(x), self.max_x, x)
 
     def repair(self, population: NDArray) -> NDArray:
-        return self.bounce_back_boundary(population, None)
-    
-    def penalize(self, raw_fitness, population, repaired, worst_fitness) -> NDArray:
-        ...
-    
-    def bounce_back_boundary(self, population: NDArray, fitness: NDArray | None = None) -> NDArray:
-        """Repairs out-of-bounds points with reflection.
+        return self.bounce_back_boundary(population)
+
+    def penalize(self, state: DESState, raw_fitness: NDArray) -> DESState:
+        """Non-Lamarckian penalty and best/worst update (des_jax._process_eval).
 
         Args:
-            population: (lambda, N) - population, may be out of bounds.
-            fitness: (lambda,) - population fitness values.
+            state: state whose population / population_repaired were just evaluated.
+            raw_fitness: (lambda,) - fitness of the evaluated points, without penalty.
 
         Returns:
-            (N, lambda) - repaired population.
+            State with `fitness` set to the selection fitness (with penalty) and
+            best/worst updated from the raw fitness.
+        """
+        raw = np.asarray(raw_fitness)
+        if self.lamarckism:
+            penalized = raw
+        else:
+            # Penalty uses worst_fitness from BEFORE this update
+            changed = state.population != state.population_repaired
+            if self.repaired_detect_mode == "all":
+                repaired = np.all(changed, axis=1)
+            else:
+                repaired = np.any(changed, axis=1)
+            dist = np.sum((state.population - state.population_repaired) ** 2, axis=1)
+            penalized = np.where(
+                repaired, state.worst_fitness + self.penalty_coef * dist, raw
+            )
+            penalized = self._delete_infs_nans(penalized).astype(raw.dtype)
+
+        # Best from RAW fitness; the evaluated point is the repaired one
+        wb = int(np.argmin(raw))
+        best_fitness, best_individual = state.best_fitness, state.best_individual
+        if raw[wb] < state.best_fitness:
+            best_fitness = np.asarray(raw[wb])
+            best_individual = state.population_repaired[wb].copy()
+
+        worst_fitness = np.maximum(state.worst_fitness, np.max(raw))
+
+        return dataclasses.replace(
+            state,
+            fitness=penalized,
+            best_fitness=best_fitness,
+            best_individual=best_individual,
+            worst_fitness=worst_fitness,
+        )
+
+    def bounce_back_boundary(self, population: NDArray) -> NDArray:
+        """Repairs out-of-bounds points with (modulo) reflection.
+
+        Args:
+            population: (lambda, N) or (N,) - points, may be out of bounds.
+
+        Returns:
+            Repaired points, same shape as the input.
         """
         lower = self.lower
         upper = self.upper
-        span = self.upper - self.lower
+        span = self.span
 
         def one_pass(v):
-
             v = np.where(v < lower, lower + np.abs(lower - v) % span, v)
             v = np.where(v > upper, upper - np.abs(upper - v) % span, v)
             return v
@@ -78,9 +128,7 @@ class ConstraintHandler:
 
     def _infeasible_mask(self, population: NDArray) -> NDArray:
         """(lambda,) - True for points violating at least one bound."""
-        lower = self.lower
-        upper = self.upper
-        return np.any((population < lower) | (population > upper), axis=1)
+        return np.any((population < self.lower) | (population > self.upper), axis=1)
 
     def _needs_repair(self, population: NDArray) -> bool:
         """Whether the population has to be repaired.

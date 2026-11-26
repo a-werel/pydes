@@ -17,6 +17,8 @@ class DESConfig:
     shift_learning_rate: float | None = None  # default 4 / (n + 4)
     history_size: int | None = None
     max_iter: int | None = None  # size of the log buffers
+    mutation_scale: float | None = None  # F, default 1/sqrt(2)
+    noise_scale: float | None = None  # epsilon, default 1e-8 / E||N(0, I)||
     # extra - not in the canonical implementation, but effective
     tol: float = 1e-12
     stop_fitness: float = -np.inf

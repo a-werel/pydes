@@ -6,7 +6,7 @@ from numpy.typing import NDArray
 @dataclass
 class DESState:
     population: NDArray  # (lambda, N) - population (may be out of bounds)
-    population_repaired: NDArray  # (N, lambda) - population after BCHM specified by the config
+    population_repaired: NDArray  # (lambda, N) - population after BCHM specified by the config
     fitness: NDArray  # (lambda,) - fitness used for selection (with penalty)
     best_fitness: NDArray
     best_individual: NDArray  # (N,)
