@@ -64,11 +64,75 @@ BUDGET_FRACTIONS = np.array(
 )
 
 
+def make_targets(n_targets=51, log_max=2.0, log_min=-8.0, power=2.0):
+    """Targets 10^k with k from log_max down to log_min, denser near log_min.
+
+    k = log_min + (log_max - log_min) * (1 - u)^power, u = linspace(0, 1, n_targets).
+    power = 1 gives evenly spaced exponents; larger power packs more targets near 10^log_min.
+    """
+    u = np.linspace(0.0, 1.0, n_targets)
+    return 10.0 ** (log_min + (log_max - log_min) * (1.0 - u) ** power)
+
+
+def checkpoint_evals(budget):
+    """Numbers of evaluations at which CheckpointRecorder stores the best error."""
+    return np.rint(BUDGET_FRACTIONS * budget).astype(np.int64)
+
+
+class CheckpointRecorder:
+    """Records the best error (f - f_global) after each checkpoint of the budget.
+
+    Raw data for the ECDF: hits of any set of targets, relative to any reference value, can
+    be computed from it afterwards (see hits_from_checkpoint_errors).
+    """
+
+    def __init__(self, batch_fn, f_global, budget, stop_error=None):
+        self.batch_fn, self.f_global = batch_fn, f_global
+        self.checkpoints = checkpoint_evals(budget)
+        # end the run once the error is this small: no target below it, nothing to record
+        self.stop_error = stop_error
+        self.n_evals = 0
+        self.best_error = np.inf
+        self.errors = np.full(len(self.checkpoints), np.nan)
+
+    def evaluate_batch(self, X):
+        f = np.asarray(self.batch_fn(X), dtype=float)
+        if len(f) == 0:
+            return f
+        # best error so far after each evaluation of the batch (non-increasing)
+        running_best = np.minimum.accumulate(np.minimum(f - self.f_global, self.best_error))
+        n_before, self.n_evals = self.n_evals, self.n_evals + len(f)
+        reached = (self.checkpoints > n_before) & (self.checkpoints <= self.n_evals)
+        self.errors[reached] = running_best[self.checkpoints[reached] - n_before - 1]
+        self.best_error = float(running_best[-1])
+        if self.stop_error is not None and self.best_error <= self.stop_error:
+            raise AllTargetsHit
+        return f
+
+    def checkpoint_errors(self):
+        """Best error at every checkpoint; checkpoints after the end of the run (early stop,
+        stalled run) keep the final best error, as the run would not get any worse."""
+        return np.where(np.isnan(self.errors), self.best_error, self.errors)
+
+
+def hits_from_checkpoint_errors(errors, targets, budget):
+    """(runs, checkpoints) best errors -> list of hit_evals arrays, one per run, for ecdf().
+
+    A target counts as hit at the first checkpoint whose best error is <= target (inf = never).
+    The ECDF is only evaluated at the checkpoints, so this loses no information.
+    """
+    evals = checkpoint_evals(budget).astype(float)
+    hit = np.asarray(errors)[:, :, np.newaxis] <= targets[np.newaxis, np.newaxis, :]
+    first = np.argmax(hit, axis=1)  # (runs, targets): first checkpoint with a hit
+    return list(np.where(hit.any(axis=1), evals[first], np.inf))
+
+
 def ecdf(hits, evals_per_dim_grid, n_dims):
     """Fraction of (run, target) pairs hit within each number of f-evals / dimension."""
     times = np.concatenate(hits) / n_dims
-    # when summing, True = 1.
-    return np.array([(np.sum(times <= t) / len(times)) for t in evals_per_dim_grid])
+    # relative tolerance: hits recorded exactly at a checkpoint must not miss it by rounding
+    # (e.g. 0.03 * 10000 is 299.99999999999997 in floating point)
+    return np.array([np.mean(times <= t * (1 + 1e-9)) for t in evals_per_dim_grid])
 
 
 CURVE_STYLES = [
@@ -137,22 +201,33 @@ def results_file(results_dir, n_dims, pset_name, alg) -> Path:
     return Path(results_dir) / name
 
 
-def _load_hits(results_dir, dims, pset_names, alg, n_targets):
-    """hits[n_dims][pset_idx] -> list of hit_evals arrays (one per run), read from result files."""
-    hits = {}
+def _load_checkpoint_errors(results_dir, dims, pset_names, alg):
+    """errors[n_dims][pset_name] -> (runs, 2 + checkpoints) array, rows: fn, seed, best errors.
+
+    Rows are written by generate_ecdf_data(); a missing file gives an empty array (with a warning).
+    """
+    errors = {}
     for n_dims in dims:
-        hits[n_dims] = []
+        errors[n_dims] = {}
         for pset_name in pset_names:
             file = results_file(results_dir, n_dims, pset_name, alg)
             if file.exists() and file.stat().st_size > 0:
-                runs = list(np.loadtxt(file, ndmin=2))
+                errors[n_dims][pset_name] = np.loadtxt(file, ndmin=2)
             else:
-                # plot_ecdf can't handle an empty list, so use one run that hit no target:
-                # the panel then shows a flat line at 0
                 warnings.warn(f"missing results file {file}, plotting it as 0", stacklevel=2)
-                runs = [np.full(n_targets, np.inf)]
-            hits[n_dims].append(runs)
-    return hits
+                errors[n_dims][pset_name] = np.empty((0, 2 + len(BUDGET_FRACTIONS)))
+    return errors
+
+
+def _best_found_errors(errors_per_alg, n_dims):
+    """fn -> smallest error ever reached on fn in n_dims, over all algorithms and runs."""
+    best = {}
+    for errors in errors_per_alg:
+        for rows in errors[n_dims].values():
+            for row in rows:
+                fn = int(row[0])
+                best[fn] = min(best.get(fn, np.inf), float(np.min(row[2:])))
+    return best
 
 
 # <project>/results, independent of the current working directory
@@ -173,11 +248,36 @@ def plot_ecdf_from_experiments_results(
     budget_per_dim=10000,
     algs=("des", "csa", "csa_off50"),
     labels=("DES", "DES + CSA", "DES + CSA off-50"),
-    n_targets=51,
+    targets=None,
+    reference="optimum",
     path="ecdf.png",
 ):
-    """Load the result files written by main() and plot them with plot_ecdf."""
+    """Load the result files written by generate_ecdf_data() and plot them with plot_ecdf.
+
+    reference:
+        "optimum"    - error = f - f*, f* the known optimum of the CEC function (100 * fn).
+        "best_found" - error = f - f_best, f_best the best value found on that function and
+                       dimension by any of `algs` in any run (one common reference for all of
+                       them), so a target is "how close to the best known result".
+    targets: error targets, default make_targets().
+    """
     if not Path(results_dir).is_dir():
         raise FileNotFoundError(f"results directory {Path(results_dir).resolve()} does not exist")
-    hits_per_alg = [_load_hits(results_dir, dims, pset_names, alg, n_targets) for alg in algs]
+    if reference not in ("optimum", "best_found"):
+        raise ValueError(f"unknown reference {reference!r}")
+    targets = make_targets() if targets is None else np.asarray(targets)
+    errors_per_alg = [_load_checkpoint_errors(results_dir, dims, pset_names, alg) for alg in algs]
+
+    hits_per_alg = [{n_dims: [] for n_dims in dims} for _ in algs]
+    for n_dims in dims:
+        best = _best_found_errors(errors_per_alg, n_dims) if reference == "best_found" else {}
+        for errors, hits in zip(errors_per_alg, hits_per_alg, strict=True):
+            for pset_name in pset_names:
+                rows = errors[n_dims][pset_name]
+                errs = rows[:, 2:]
+                if reference == "best_found":
+                    errs = errs - np.array([[best[int(fn)]] for fn in rows[:, 0]])
+                runs = hits_from_checkpoint_errors(errs, targets, budget_per_dim * n_dims)
+                # plot_ecdf can't handle an empty list: one run that hit nothing gives a 0 line
+                hits[n_dims].append(runs or [np.full(len(targets), np.inf)])
     plot_ecdf(hits_per_alg, list(pset_names), budget_per_dim, labels=labels, path=path)

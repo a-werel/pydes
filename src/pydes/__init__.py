@@ -2,6 +2,7 @@ import contextlib
 import multiprocessing as mp
 import os
 import time
+from typing import NamedTuple
 
 import cma
 import numpy as np
@@ -13,7 +14,9 @@ from pydes.DESConfig import DESConfig
 from pydes.ECDFVisualize import (
     DEFAULT_RESULTS_DIR,
     AllTargetsHit,
+    CheckpointRecorder,
     TargetRecorder,
+    make_targets,
     plot_ecdf_from_experiments_results,
     results_file,
 )
@@ -27,15 +30,6 @@ DIMS = [10, 30, 50, 100]
 # SLURM sets this to --cpus-per-task; locally fall back to all cores
 N_WORKERS = int(os.environ.get("SLURM_CPUS_PER_TASK", os.cpu_count() or 1))
 BUDGET_PER_DIM = 10000  # budget = BUDGET_PER_DIM * n_dims
-
-def make_targets(n_targets=51, log_max=2.0, log_min=-8.0, power=2.0) -> NDArray:
-    """Targets 10^k with k from log_max down to log_min, denser near log_min.
-
-    k = log_min + (log_max - log_min) * (1 - u)^power, u = linspace(0, 1, n_targets).
-    power = 1 gives evenly spaced exponents; larger power packs more targets near 10^log_min.
-    """
-    u = np.linspace(0.0, 1.0, n_targets)
-    return 10.0 ** (log_min + (log_max - log_min) * (1.0 - u) ** power)
 
 
 TARGETS = make_targets()
@@ -95,17 +89,14 @@ def write_cmaes_results(problem, budget, popsize, seed, filename):
 
 
 def run_des(problem, budget, popsize, seed, variant="des") -> NDArray:
-    """One DES run (variant from DES_VARIANTS). Returns after how many evaluations each target
-    was reached (inf = never)."""
+    """One DES run (variant from DES_VARIANTS). Returns the best error f - f* at each budget
+    checkpoint (BUDGET_FRACTIONS), the raw data for the ECDF."""
     rng = np.random.default_rng(seed)
-    # vectorized: the whole population goes to cecpy in one call; the run ends as soon as
-    # every target is hit (the ECDF can't change any more after that)
-    recorder = TargetRecorder(
-        problem.evaluate,
-        problem.f_global,
-        TARGETS,
-        batch_fn=problem.evaluate_batch,
-        stop_when_all_hit=True,
+    # vectorized: the whole population goes to cecpy in one call. The run ends once the error
+    # is below the smallest target: nothing can change in the ECDF after that, for f* and for
+    # f_best alike (f_best >= f*, so f - f_best <= f - f*)
+    recorder = CheckpointRecorder(
+        problem.evaluate_batch, problem.f_global, budget, stop_error=float(np.min(TARGETS))
     )
     lb, ub = problem.lb, problem.ub
     n_dims = len(lb)
@@ -125,29 +116,39 @@ def run_des(problem, budget, popsize, seed, variant="des") -> NDArray:
     population = rng.uniform(lb, ub, size=(popsize, n_dims))
     with contextlib.suppress(AllTargetsHit):
         des.optimize(population, recorder.evaluate_batch, seed)
-    return recorder.hit_evals
+    return recorder.checkpoint_errors()
 
 
-def _run_task(task):
-    """Worker: one run of one variant. Returns the task and its hits; the main process writes."""
-    fn, n_dims, pset_name, variant, seed = task
+class Task(NamedTuple):
+    """One independent run: one DES variant on one CEC2017 function, dimension and seed."""
+
+    fn: int  # CEC2017 function number, 1..30
+    n_dims: int
+    pset_name: str  # function group, used for the result file name
+    variant: str  # key of DES_VARIANTS
+    seed: int
+
+
+def _run_task(task: Task):
+    """Worker: one run of one variant. Returns the task and its checkpoint errors; the main
+    process writes them."""
     start = time.perf_counter()
-    hits = run_des(CECProblem(fn, n_dims), BUDGET_PER_DIM * n_dims, None, seed, variant)
-    return task, hits, time.perf_counter() - start
+    problem = CECProblem(task.fn, task.n_dims)
+    errors = run_des(problem, BUDGET_PER_DIM * task.n_dims, None, task.seed, task.variant)
+    return task, errors, time.perf_counter() - start
 
 
-def make_tasks(dims=DIMS, n_runs=N_RUNS, variants=tuple(DES_VARIANTS)):
-    """(fn, n_dims, pset_name, variant, seed) for every run, the longest first (large dimension,
-    then hybrid/composition functions) so that no long run is left trailing at the end."""
+def make_tasks(dims=DIMS, n_runs=N_RUNS, variants=tuple(DES_VARIANTS)) -> list[Task]:
+    """Every run of the experiment, the most expensive first."""
     tasks = [
-        (fn, n_dims, pset_name, variant, SEED + run)  # the same seeds for every variant
+        Task(fn, n_dims, pset_name, variant, seed=SEED + run)  # the same seeds for every variant
         for n_dims in dims
         for pset_name, fns in PSETS.items()
         for fn in fns
         for variant in variants
         for run in range(n_runs)
     ]
-    return sorted(tasks, key=lambda t: (-t[1], -t[0]))
+    return sorted(tasks, key=lambda task: (task.n_dims, task.fn), reverse=True)
 
 
 def generate_ecdf_data(results_dir=DEFAULT_RESULTS_DIR, tasks=None, n_workers=N_WORKERS):
@@ -158,28 +159,37 @@ def generate_ecdf_data(results_dir=DEFAULT_RESULTS_DIR, tasks=None, n_workers=N_
     with mp.Pool(n_workers) as pool:
         # imap_unordered: a failing run raises here instead of being lost silently, and every
         # result is written as soon as it arrives (only this process writes the files)
-        for done, (task, hits, seconds) in enumerate(pool.imap_unordered(_run_task, tasks), 1):
-            fn, n_dims, pset_name, variant, seed = task
-            with open(results_file(results_dir, n_dims, pset_name, variant), "a") as f:
-                np.savetxt(f, hits[np.newaxis, :])
+        for done, (task, errors, seconds) in enumerate(pool.imap_unordered(_run_task, tasks), 1):
+            file = results_file(results_dir, task.n_dims, task.pset_name, task.variant)
+            # one line per run: fn, seed, best error at each checkpoint of BUDGET_FRACTIONS
+            with open(file, "a") as f:
+                np.savetxt(f, np.concatenate([[task.fn, task.seed], errors])[np.newaxis, :])
             print(
-                f"[{done}/{len(tasks)}, {time.perf_counter() - start:.0f}s] D={n_dims} F{fn} "
-                f"{variant} seed={seed}: {seconds:.1f}s",
+                f"[{done}/{len(tasks)}, {time.perf_counter() - start:.0f}s] D={task.n_dims} "
+                f"F{task.fn} {task.variant} seed={task.seed}: {seconds:.1f}s",
                 flush=True,
             )
 
 
+def plot_results(results_dir=DEFAULT_RESULTS_DIR, dims=DIMS, targets=TARGETS):
+    """Both ECDF variants: error to the known optimum f* and to the best value found f_best."""
+    for reference in ("optimum", "best_found"):
+        plot_ecdf_from_experiments_results(
+            results_dir,
+            dims=tuple(dims),
+            pset_names=tuple(PSET_NAMES),
+            budget_per_dim=BUDGET_PER_DIM,
+            algs=tuple(DES_VARIANTS),
+            labels=tuple(VARIANT_LABELS[v] for v in DES_VARIANTS),
+            targets=targets,
+            reference=reference,
+            path=results_dir / f"ecdf_{reference}.png",
+        )
+
+
 def main():
     generate_ecdf_data()
-    plot_ecdf_from_experiments_results(
-        path=DEFAULT_RESULTS_DIR / "ecdf.png",
-        dims=tuple(DIMS),
-        pset_names=tuple(PSET_NAMES),
-        budget_per_dim=BUDGET_PER_DIM,
-        algs=tuple(DES_VARIANTS),
-        labels=tuple(VARIANT_LABELS[v] for v in DES_VARIANTS),
-        n_targets=len(TARGETS),
-    )
+    plot_results()
 
 
 if __name__ == "__main__":

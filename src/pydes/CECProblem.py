@@ -4,7 +4,8 @@ import numpy as np
 from cecpy.benchmark import CECEdition, CECEvaluator
 from numpy.typing import NDArray
 
-# Official CEC2017 numbering (F1..F30, F2 included); cecpy is checked against the organisers' C code.
+# Official CEC2017 numbering (F1..F30, F2 included); cecpy is checked against the organisers'
+# C code.
 # NOTE: opfunu's cec2017.Fk2017 is NOT the official Fk (it drops F2 and renumbers the rest).
 CEC2017_NAMES = {
     1: "Bent Cigar",

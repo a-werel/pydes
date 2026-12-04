@@ -7,7 +7,7 @@
 #SBATCH --ntasks=1                 # liczba zadań (jeden proces Pythona z multiprocessing)
 #SBATCH --cpus-per-task=128        # cały węzeł h51-h53 = rozmiar puli procesów
 #SBATCH --mem=64G                  # pamięć RAM (128 workerów x ~0.3 GB + zapas)
-#SBATCH --time=02:00:00            # maksymalny czas wykonania (szacunek ~10-15 min z cecpy + duży zapas)
+#SBATCH --time=04:00:00            # maksymalny czas wykonania (szacunek ~1 h przy 128 workerach + zapas)
 
 # --- Polecenia do wykonania ---
 set -euo pipefail

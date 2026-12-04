@@ -5,7 +5,16 @@ from pydes import TARGETS, run_des
 from pydes.CECProblem import CECProblem
 from pydes.DES import DES
 from pydes.DESConfig import DESConfig
-from pydes.ECDFVisualize import AllTargetsHit, TargetRecorder
+from pydes.ECDFVisualize import (
+    BUDGET_FRACTIONS,
+    AllTargetsHit,
+    CheckpointRecorder,
+    TargetRecorder,
+    _best_found_errors,
+    checkpoint_evals,
+    ecdf,
+    hits_from_checkpoint_errors,
+)
 
 
 def test_cec_problem_batch_matches_single_points_and_optimum():
@@ -60,11 +69,51 @@ def test_vectorized_des_is_identical_to_point_by_point(fn):
     np.testing.assert_array_equal(x_vec, x_one)
 
 
+def test_checkpoint_recorder_matches_naive_running_minimum():
+    rng = np.random.default_rng(5)
+    budget, f_global = 1000, 100.0
+    values = f_global + 10.0 ** rng.uniform(-3, 3, size=budget)
+    rec = CheckpointRecorder(lambda X: values[X[:, 0].astype(int)], f_global, budget)
+    for chunk in np.array_split(np.arange(budget), 37):  # batches cross checkpoints irregularly
+        rec.evaluate_batch(chunk[:, np.newaxis])
+    naive_best = np.minimum.accumulate(values - f_global)
+    np.testing.assert_array_equal(rec.checkpoint_errors(), naive_best[checkpoint_evals(budget) - 1])
+
+
+def test_checkpoint_recorder_early_stop_keeps_final_error():
+    rec = CheckpointRecorder(lambda X: np.full(len(X), 1e-9), 0.0, 1000, stop_error=1e-8)
+    with pytest.raises(AllTargetsHit):
+        rec.evaluate_batch(np.zeros((15, 2)))  # reaches the first checkpoint (10) only
+    np.testing.assert_array_equal(rec.checkpoint_errors(), np.full(len(BUDGET_FRACTIONS), 1e-9))
+
+
+def test_hits_from_checkpoint_errors_and_ecdf():
+    budget, n_dims = 1000, 10
+    targets = np.array([10.0, 1.0, 0.1])
+    errors = np.array([np.linspace(20, 0.5, len(BUDGET_FRACTIONS))])  # reaches 10 and 1, not 0.1
+    (hits,) = hits_from_checkpoint_errors(errors, targets, budget)
+    evals = checkpoint_evals(budget)
+    assert hits[0] == evals[np.argmax(errors[0] <= 10.0)]
+    assert hits[1] == evals[np.argmax(errors[0] <= 1.0)]
+    assert np.isinf(hits[2])
+    # at the full budget 2 of 3 targets are hit; float grid 0.03 * 100 must still count
+    curve = ecdf([hits], BUDGET_FRACTIONS * budget / n_dims, n_dims)
+    assert curve[-1] == pytest.approx(2 / 3)
+    assert np.all(np.diff(curve) >= 0)
+
+
+def test_best_found_reference_is_shared_by_all_algorithms():
+    k = len(BUDGET_FRACTIONS)
+    row = lambda fn, err: np.concatenate([[fn, 0], np.full(k, err)])  # noqa: E731
+    alg_a = {10: {"g": np.array([row(21, 300.0), row(22, 100.0)])}}
+    alg_b = {10: {"g": np.array([row(21, 200.0), row(22, 150.0)])}}
+    assert _best_found_errors([alg_a, alg_b], 10) == {21: 200.0, 22: 100.0}
+
+
 @pytest.mark.parametrize("variant", ["des", "csa", "csa_off50"])
 def test_run_des_variants_smoke(variant):
-    # Bent Cigar, n=10: every target (down to 1e-8) is reached in ~20-25k evaluations,
-    # after which the run ends early (AllTargetsHit)
-    hits = run_des(CECProblem(1, 10), budget=100_000, popsize=None, seed=0, variant=variant)
-    assert hits.shape == TARGETS.shape
-    assert np.all(np.isfinite(hits))
-    assert np.all(np.diff(hits) >= 0)  # targets are decreasing, so hits are non-decreasing
+    # Bent Cigar, n=10: solved to 1e-8 within the budget, after which the run ends early
+    errors = run_des(CECProblem(1, 10), budget=100_000, popsize=None, seed=0, variant=variant)
+    assert errors.shape == BUDGET_FRACTIONS.shape
+    assert np.all(np.diff(errors) <= 0)  # best error never gets worse
+    assert errors[-1] <= 1e-8
