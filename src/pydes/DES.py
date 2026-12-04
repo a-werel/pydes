@@ -8,10 +8,11 @@ from numpy.typing import NDArray
 from pydes.ConstraintHandler import ConstraintHandler
 from pydes.DESConfig import DESConfig
 from pydes.DESState import DESState
+from pydes.F_Adapter import F_Adapter
 
 
 class DES:
-    def __init__(self, config: DESConfig, seed: int):
+    def __init__(self, config: DESConfig, seed: int, f_adapter: F_Adapter | None = None):
         self.rng = np.random.default_rng(seed)
         self.config = config
         N = int(config.n_dims)
@@ -65,7 +66,6 @@ class DES:
         self.stop_fitness = float(config.stop_fitness)
         self.lamarckism = bool(config.lamarckism)
         self.bchm_config = config.bchm_config
-
         # Boundary constraint handling (also validates lower < upper)
         self.constraint_handler = ConstraintHandler(
             self.bchm_config,
@@ -74,6 +74,12 @@ class DES:
             self.population_size,
             self.selection_size,
         )
+
+        # Optional F (σ) adaptation; None keeps F constant as in canonical DES
+        self.f_adapter = f_adapter
+        if self.f_adapter is not None:
+            # DES uses equal weights, so μ_eff = μ
+            self.f_adapter.setup(n_dims=N, mu_eff=self.selection_size)
 
         # Starting point for new_mean. Default: interval midpoint.
         if config.init_point is not None:
@@ -171,6 +177,8 @@ class DES:
         # why do we need to use it inside initialize and initialize for ask tell if we are already doing it
         # in the constructor?
         self.rng = np.random.default_rng(seed)
+        if self.f_adapter is not None:
+            self.f_adapter.reset()  # fresh memory on every (re)start
         fields = self._initial_state_fields(seed)
         fitness, num_evaluated = self._evaluate_population(population, n_evals, fitness_fn)
         n_evals += num_evaluated
@@ -197,6 +205,8 @@ class DES:
 
     def initialize_for_ask_tell(self, seed: int, population: NDArray) -> DESState:
         self.rng = np.random.default_rng(seed)
+        if self.f_adapter is not None:
+            self.f_adapter.reset()
         fields = self._initial_state_fields(seed)
         ft_log, value_log, mean_log, best_val_log, worst_val_log = self._make_logs()
         return DESState(
@@ -282,33 +292,51 @@ class DES:
         selection = np.argsort(state.fitness)[:mu]
         selected_points = state.population[selection]
 
-        # Write to the history buffer
+        # F that was used to sample state.population (σ(t) in sferyczne_csa.pdf)
+        sampling_ft = state.ft
+
+        # Write to the history buffer.
+        # Points are stored divided by the F of their generation (PDF, note 3): diffs are
+        # multiplied by the current F below, so F must not act twice. With constant F = 1
+        # this is identical to canonical DES (only differences of stored points are used).
         history = state.history.copy()
-        # Watch out in out Ft adaptation, this is a compromise
-        # It has to be tested because we may want to remove it
-        history[head] = selected_points
+        history[head] = selected_points / sampling_ft
 
         # m(t+1) - unweighted mean of the mu best (Fig. 4, line 6)
-        old_mean = state.new_mean
+        old_mean = state.new_mean  # m(t): centre state.population was sampled around
         new_mean = np.mean(selected_points, axis=0)
-        dataclasses.replace(state, new_mean=new_mean)
 
-        # Δ(t) = m(t+1) - m(t) (line 7)
-        # Watch out here too
+        # Δ(t) = m(t+1) - m(t) (line 7); stored divided by F like the points
         shift = new_mean - old_mean
         shift_history = state.shift_history.copy()
-        shift_history[head] = shift
+        shift_history[head] = shift / sampling_ft
 
         # Evolution path p(t) (lines 8-12); previous path sits in the previous slot
         path_history = state.path_history.copy()
         if iteration == 1:
-            path_history[head] = shift
+            path_history[head] = shift_history[head]
         else:
             prev_path = state.path_history[(head - 1) % H]
-            path_history[head] = (1 - cc) * prev_path + math.sqrt(mu * cc * (2 - cc)) * shift
+            path_history[head] = (1 - cc) * prev_path + math.sqrt(
+                mu * cc * (2 - cc)
+            ) * shift_history[head]
 
         ft_history = state.ft_history.copy()
-        ft_history[head] = state.ft
+        ft_history[head] = sampling_ft
+
+        # F for the next generation: given from outside (ask/tell), adapted, or constant
+        if next_ft is not None:
+            ft_for_offspring = next_ft
+        elif self.f_adapter is not None:
+            ft_for_offspring = self.f_adapter.adapt(
+                shift=shift,  # raw d(t); formula (2) removes the scale itself
+                population=state.population,
+                midpoint=old_mean,
+                sigma=sampling_ft,
+                best_fitness=state.best_fitness,
+            )
+        else:
+            ft_for_offspring = sampling_ft
 
         # Sampling from history (lines 14-15): τ1, τ2, τ3 independent.
         # As in DES.R, the slot written in this iteration can also be drawn.
@@ -332,7 +360,6 @@ class DES:
 
         # New population (lines 19-20)
         epsilon_t = self.epsilon * (1 - self.epsilon_decay) ** (iteration / 2)
-        ft_for_offspring = state.ft if next_ft is None else next_ft
         population = new_mean + ft_for_offspring * diffs + epsilon_t * noise
 
         # we really need a handle method that will do it automatically
@@ -384,7 +411,7 @@ class DES:
 
     def ask(self, state: DESState) -> tuple[NDArray, DESState]:
         return state.population, state
-    
+
     def tell(
         self, population: NDArray, fitness: NDArray, state: DESState, next_ft: float | None = None
     ) -> DESState:
