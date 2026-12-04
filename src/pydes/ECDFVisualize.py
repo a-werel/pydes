@@ -64,11 +64,13 @@ BUDGET_FRACTIONS = np.array(
 )
 
 
-def make_targets(n_targets=51, log_max=2.0, log_min=-8.0, power=2.0):
-    """Targets 10^k with k from log_max down to log_min, denser near log_min.
+def make_targets(n_targets=51, log_max=2.0, log_min=-8.0, power=1.0):
+    """Targets 10^k with k from log_max down to log_min.
 
     k = log_min + (log_max - log_min) * (1 - u)^power, u = linspace(0, 1, n_targets).
-    power = 1 gives evenly spaced exponents; larger power packs more targets near 10^log_min.
+    Default power = 1: evenly spaced exponents (10^2, 10^1.8, ..., 10^-8, as in COCO/BBOB), so
+    the ECDF value is the mean fraction of the 10 decades between 10^2 and 10^-8 that a run
+    got through (0.5 ~ best error 10^-3). power > 1 packs more targets near 10^log_min.
     """
     u = np.linspace(0.0, 1.0, n_targets)
     return 10.0 ** (log_min + (log_max - log_min) * (1.0 - u) ** power)

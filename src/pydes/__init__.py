@@ -171,9 +171,12 @@ def generate_ecdf_data(results_dir=DEFAULT_RESULTS_DIR, tasks=None, n_workers=N_
             )
 
 
-def plot_results(results_dir=DEFAULT_RESULTS_DIR, dims=DIMS, targets=TARGETS):
-    """Both ECDF variants: error to the known optimum f* and to the best value found f_best."""
-    for reference in ("optimum", "best_found"):
+def plot_results(
+    results_dir=DEFAULT_RESULTS_DIR, dims=DIMS, targets=TARGETS, references=("optimum",)
+):
+    """ECDF of the error to the known optimum f* (reference="optimum"); "best_found" (error to
+    the best value found in the experiment) is available but not plotted by default."""
+    for reference in references:
         plot_ecdf_from_experiments_results(
             results_dir,
             dims=tuple(dims),
@@ -183,7 +186,7 @@ def plot_results(results_dir=DEFAULT_RESULTS_DIR, dims=DIMS, targets=TARGETS):
             labels=tuple(VARIANT_LABELS[v] for v in DES_VARIANTS),
             targets=targets,
             reference=reference,
-            path=results_dir / f"ecdf_{reference}.png",
+            path=results_dir / ("ecdf.png" if reference == "optimum" else f"ecdf_{reference}.png"),
         )
 
 
