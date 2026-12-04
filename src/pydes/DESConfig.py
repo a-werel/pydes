@@ -38,7 +38,13 @@ class DESConfig:
     lamarckism: bool = False
     # Obiekt konfigurator sposobu
     bchm_config: ConstraintHandlerConfig = ConstraintHandlerConfig()
-    init_point: NDArray | None = None  # starting point for newMean. Default: interval midpoint.
+    # m(1), the midpoint of the initial population. Default: the mean of the initial population
+    # (DES paper, Fig. 4 line 3).
+    init_point: NDArray | None = None
+    # Evaluate the population midpoint m(t) together with each population (DES paper, Fig. 4
+    # lines 4 and 22). The evaluation counts towards the budget and the best-so-far result, but
+    # the midpoint is not added to the population.
+    evaluate_midpoint: bool = True
 
     # Diagnostic logging
     log_all: bool = False

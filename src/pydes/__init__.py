@@ -113,7 +113,10 @@ def run_des(problem, budget, popsize, seed, variant="des") -> NDArray:
         vectorized=True,
     )
     des = DES(config, seed, f_adapter=DES_VARIANTS[variant]())
-    population = rng.uniform(lb, ub, size=(popsize, n_dims))
+    # DES paper, Section VI-A: the initial population is uniform in the middle third of the
+    # box, [l + (u - l) / 3, u - (u - l) / 3]; m(1) is its mean (DES default)
+    third = (ub - lb) / 3
+    population = rng.uniform(lb + third, ub - third, size=(popsize, n_dims))
     with contextlib.suppress(AllTargetsHit):
         des.optimize(population, recorder.evaluate_batch, seed)
     return recorder.checkpoint_errors()
@@ -171,23 +174,30 @@ def generate_ecdf_data(results_dir=DEFAULT_RESULTS_DIR, tasks=None, n_workers=N_
             )
 
 
-def plot_results(
-    results_dir=DEFAULT_RESULTS_DIR, dims=DIMS, targets=TARGETS, references=("optimum",)
-):
-    """ECDF of the error to the known optimum f* (reference="optimum"); "best_found" (error to
-    the best value found in the experiment) is available but not plotted by default."""
-    for reference in references:
-        plot_ecdf_from_experiments_results(
-            results_dir,
-            dims=tuple(dims),
-            pset_names=tuple(PSET_NAMES),
-            budget_per_dim=BUDGET_PER_DIM,
-            algs=tuple(DES_VARIANTS),
-            labels=tuple(VARIANT_LABELS[v] for v in DES_VARIANTS),
-            targets=targets,
-            reference=reference,
-            path=results_dir / ("ecdf.png" if reference == "optimum" else f"ecdf_{reference}.png"),
-        )
+def plot_results(results_dir=DEFAULT_RESULTS_DIR, dims=DIMS, fixed_targets=TARGETS):
+    """ecdf.png: targets of the DES paper (per function, between the lowest and the highest error
+    of the compared variants); ecdf_fixed_targets.png: the same targets f - f* for every function."""
+    common = dict(
+        dims=tuple(dims),
+        pset_names=tuple(PSET_NAMES),
+        budget_per_dim=BUDGET_PER_DIM,
+        algs=tuple(DES_VARIANTS),
+        labels=tuple(VARIANT_LABELS[v] for v in DES_VARIANTS),
+    )
+    plot_ecdf_from_experiments_results(
+        results_dir,
+        targets=None,
+        path=results_dir / "ecdf.png",
+        title="Targets per function: 10^0.2 steps between the best and the worst error",
+        **common,
+    )
+    plot_ecdf_from_experiments_results(
+        results_dir,
+        targets=fixed_targets,
+        path=results_dir / "ecdf_fixed_targets.png",
+        title="Fixed targets f - f* from 1e2 to 1e-8",
+        **common,
+    )
 
 
 def main():

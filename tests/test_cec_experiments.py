@@ -10,10 +10,10 @@ from pydes.ECDFVisualize import (
     AllTargetsHit,
     CheckpointRecorder,
     TargetRecorder,
-    _best_found_errors,
     checkpoint_evals,
-    ecdf,
-    hits_from_checkpoint_errors,
+    ecdf_curves,
+    paper_targets,
+    problem_curve,
 )
 
 
@@ -87,27 +87,38 @@ def test_checkpoint_recorder_early_stop_keeps_final_error():
     np.testing.assert_array_equal(rec.checkpoint_errors(), np.full(len(BUDGET_FRACTIONS), 1e-9))
 
 
-def test_hits_from_checkpoint_errors_and_ecdf():
-    budget, n_dims = 1000, 10
+def test_paper_targets_span_worst_to_best_in_steps_of_10_to_02():
+    targets = paper_targets(1e-3, 1e2)
+    assert targets[0] == pytest.approx(1e2) and targets[-1] == pytest.approx(1e-3)
+    np.testing.assert_allclose(np.diff(np.log10(targets)), -0.2)
+    assert len(targets) == 26
+    # a range that is not a multiple of the step: the last target stays above the best error
+    assert paper_targets(0.5, 1e2)[-1] >= 0.5
+    assert len(paper_targets(7.0, 7.0)) == 1
+
+
+def test_problem_curve_counts_run_target_pairs():
     targets = np.array([10.0, 1.0, 0.1])
-    errors = np.array([np.linspace(20, 0.5, len(BUDGET_FRACTIONS))])  # reaches 10 and 1, not 0.1
-    (hits,) = hits_from_checkpoint_errors(errors, targets, budget)
-    evals = checkpoint_evals(budget)
-    assert hits[0] == evals[np.argmax(errors[0] <= 10.0)]
-    assert hits[1] == evals[np.argmax(errors[0] <= 1.0)]
-    assert np.isinf(hits[2])
-    # at the full budget 2 of 3 targets are hit; float grid 0.03 * 100 must still count
-    curve = ecdf([hits], BUDGET_FRACTIONS * budget / n_dims, n_dims)
-    assert curve[-1] == pytest.approx(2 / 3)
+    errors = np.array([np.linspace(20, 0.5, len(BUDGET_FRACTIONS)), np.full(len(BUDGET_FRACTIONS), 0.1)])
+    curve = problem_curve(errors, targets)
+    assert curve[0] == pytest.approx(3 / 6)  # run 2 hits all 3 targets, run 1 none yet
+    assert curve[-1] == pytest.approx(5 / 6)  # run 1 ends at 0.5: hits 10 and 1, not 0.1
     assert np.all(np.diff(curve) >= 0)
 
 
-def test_best_found_reference_is_shared_by_all_algorithms():
+def test_ecdf_curves_paper_targets_are_shared_by_algorithms_and_functions_weigh_equally():
     k = len(BUDGET_FRACTIONS)
     row = lambda fn, err: np.concatenate([[fn, 0], np.full(k, err)])  # noqa: E731
-    alg_a = {10: {"g": np.array([row(21, 300.0), row(22, 100.0)])}}
-    alg_b = {10: {"g": np.array([row(21, 200.0), row(22, 150.0)])}}
-    assert _best_found_errors([alg_a, alg_b], 10) == {21: 200.0, 22: 100.0}
+    # F21: A always 1e2 (the worst), B always 1e-3 (the best) -> A hits 1 of 26 targets, B all
+    # F22: A has two runs, B one; every run is at 0 (floored at 1e-8) -> one target, hit by all
+    alg_a = {10: {"g": np.array([row(21, 1e2), row(22, 0.0), row(22, 0.0)])}}
+    alg_b = {10: {"g": np.array([row(21, 1e-3), row(22, 0.0)])}}
+    (curve_a,), (curve_b,) = (c[10] for c in ecdf_curves([alg_a, alg_b], [10], ["g"]))
+    np.testing.assert_allclose(curve_a, (1 / 26 + 1) / 2)
+    np.testing.assert_allclose(curve_b, 1.0)
+    # fixed targets: the same targets for every function, relative to f*
+    (fixed_a,), _ = (c[10] for c in ecdf_curves([alg_a, alg_b], [10], ["g"], np.array([1.0])))
+    np.testing.assert_allclose(fixed_a, 0.5)
 
 
 @pytest.mark.parametrize("variant", ["des", "csa", "csa_off50"])

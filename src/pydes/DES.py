@@ -85,11 +85,11 @@ class DES:
             # DES uses equal weights, so μ_eff = μ
             self.f_adapter.setup(n_dims=N, mu_eff=self.selection_size)
 
-        # Starting point for new_mean. Default: interval midpoint.
-        if config.init_point is not None:
-            self.init_point = np.asarray(config.init_point).astype(dtype)
-        else:
-            self.init_point = (self.upper + self.lower) / 2
+        # m(1). None: the mean of the initial population, set in initialize*() (Fig. 4 line 3)
+        self.init_point = (
+            np.asarray(config.init_point).astype(dtype) if config.init_point is not None else None
+        )
+        self.evaluate_midpoint = bool(config.evaluate_midpoint)
 
         # Random generator. Created once here and reseeded in initialize*(seed),
         # so every run is reproducible and every iteration draws fresh numbers.
@@ -148,7 +148,7 @@ class DES:
 
     def _initial_state_fields(self, seed):
         return dict(
-            new_mean=self.init_point,
+            new_mean=self.init_point,  # None -> replaced by the population mean in initialize*()
             cum_mean=(self.upper + self.lower) / 2,
             history=np.zeros((self.history_size, self.selection_size, self.n_dims), self.dtype),
             shift_history=np.zeros((self.history_size, self.n_dims), self.dtype),
@@ -193,6 +193,8 @@ class DES:
         if self.f_adapter is not None:
             self.f_adapter.reset()  # fresh memory on every (re)start
         fields = self._initial_state_fields(seed)
+        if fields["new_mean"] is None:
+            fields["new_mean"] = np.mean(population, axis=0)  # m(1) (Fig. 4 line 3)
         fitness, num_evaluated = self._evaluate_population(population, n_evals, fitness_fn)
         n_evals += num_evaluated
         ft_log, value_log, mean_log, best_val_log, worst_val_log = self._make_logs()
@@ -221,6 +223,8 @@ class DES:
         if self.f_adapter is not None:
             self.f_adapter.reset()
         fields = self._initial_state_fields(seed)
+        if fields["new_mean"] is None:
+            fields["new_mean"] = np.mean(np.asarray(population, self.dtype), axis=0)
         ft_log, value_log, mean_log, best_val_log, worst_val_log = self._make_logs()
         return DESState(
             fitness=np.full((self.population_size), np.inf, self.dtype),
@@ -523,13 +527,40 @@ class DES:
                     initial_fitness_pending = False
             else:
                 fitness, _ = self._evaluate_population(population, state.n_evals, fitness_fn)
+            midpoint = state.new_mean  # m(t): the point this population was generated around
             state = self.tell(population, fitness, state)
             total_steps_in_restarts += 1
-            # Safeguard: stop if nothing could be evaluated for too long (budget never used up)
+            # Safeguard: stop if nothing could be evaluated for too long (budget never used up).
+            # Counts population evaluations only, so a feasible midpoint can't hide a stall.
             stalled_generations = stalled_generations + 1 if state.n_evals == evals_before else 0
             if stalled_generations >= self.max_stalled_generations:
                 break
+            state = self._evaluate_midpoint(state, midpoint, fitness_fn)
         return state.best_fitness, state.best_individual
+
+    def _evaluate_midpoint(self, state: DESState, midpoint: NDArray, fitness_fn: Callable):
+        """evaluate(X(t), m(t)) from Fig. 4 (lines 4, 22): the midpoint is evaluated after its
+        population, counts towards the budget and the best-so-far result, but is not added to
+        the population ("The midpoint should not be included in the population", Sec. IV).
+        Skipped when disabled, out of budget or outside the bounds (infeasible points are never
+        evaluated). Only optimize() does this; an external ask/tell loop has to do it itself."""
+        in_bounds = bool(np.all((midpoint >= self.lower) & (midpoint <= self.upper)))
+        if not (self.evaluate_midpoint and in_bounds and state.n_evals < self.budget):
+            return state
+        if self.vectorized:
+            value = np.asarray(fitness_fn(midpoint[np.newaxis, :]))[0]
+        else:
+            value = fitness_fn(midpoint)
+        value = float(self.constraint_handler._delete_infs_nans(np.asarray(value)))
+        best_fitness, best_individual = state.best_fitness, state.best_individual
+        if value < best_fitness:
+            best_fitness, best_individual = np.asarray(value, self.dtype), np.array(midpoint)
+        return dataclasses.replace(
+            state,
+            n_evals=state.n_evals + 1,
+            best_fitness=best_fitness,
+            best_individual=best_individual,
+        )
 
     def stop(self, state: DESState, total_steps_in_restarts: int, max_iter: int | None = None):
         return (

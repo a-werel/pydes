@@ -84,8 +84,8 @@ def checkpoint_evals(budget):
 class CheckpointRecorder:
     """Records the best error (f - f_global) after each checkpoint of the budget.
 
-    Raw data for the ECDF: hits of any set of targets, relative to any reference value, can
-    be computed from it afterwards (see hits_from_checkpoint_errors).
+    Raw data for the ECDF: hits of any set of targets can be computed from it afterwards
+    (see ecdf_curves).
     """
 
     def __init__(self, batch_fn, f_global, budget, stop_error=None):
@@ -117,24 +117,69 @@ class CheckpointRecorder:
         return np.where(np.isnan(self.errors), self.best_error, self.errors)
 
 
-def hits_from_checkpoint_errors(errors, targets, budget):
-    """(runs, checkpoints) best errors -> list of hit_evals arrays, one per run, for ecdf().
+# CEC convention: an error below 1e-8 counts as 0, i.e. the optimum is found
+ERROR_FLOOR = 1e-8
+# DES paper, p. 93: neighbouring targets differ by a factor of 10^0.2
+PAPER_TARGET_STEP = 0.2
 
-    A target counts as hit at the first checkpoint whose best error is <= target (inf = never).
-    The ECDF is only evaluated at the checkpoints, so this loses no information.
+
+def paper_targets(q_low, q_high, step=PAPER_TARGET_STEP):
+    """Targets of the DES paper (p. 93) for one problem and dimension.
+
+    q_low, q_high: the lowest and the highest error reported by all compared algorithms. The
+    targets form a log scale from q_high down to q_low, neighbours differ by a factor 10^step.
     """
-    evals = checkpoint_evals(budget).astype(float)
-    hit = np.asarray(errors)[:, :, np.newaxis] <= targets[np.newaxis, np.newaxis, :]
-    first = np.argmax(hit, axis=1)  # (runs, targets): first checkpoint with a hit
-    return list(np.where(hit.any(axis=1), evals[first], np.inf))
+    log_high, log_low = np.log10(q_high), np.log10(q_low)
+    k = np.arange(int(np.floor((log_high - log_low) / step + 1e-9)) + 1)
+    return 10.0 ** (log_high - step * k)
 
 
-def ecdf(hits, evals_per_dim_grid, n_dims):
-    """Fraction of (run, target) pairs hit within each number of f-evals / dimension."""
-    times = np.concatenate(hits) / n_dims
-    # relative tolerance: hits recorded exactly at a checkpoint must not miss it by rounding
-    # (e.g. 0.03 * 10000 is 299.99999999999997 in floating point)
-    return np.array([np.mean(times <= t * (1 + 1e-9)) for t in evals_per_dim_grid])
+def problem_curve(errors, targets):
+    """(runs, checkpoints) best errors -> fraction of (run, target) pairs hit at each checkpoint.
+
+    The relative tolerance keeps a target computed as 10^log10(q) from missing q by rounding.
+    """
+    hit = np.asarray(errors)[:, :, np.newaxis] <= np.asarray(targets) * (1 + 1e-9)
+    return hit.mean(axis=(0, 2))
+
+
+def ecdf_curves(errors_per_alg, dims, pset_names, targets=None):
+    """ECDF of every algorithm at the BUDGET_FRACTIONS checkpoints.
+
+    errors_per_alg[i][n_dims][pset_name]: rows fn, seed, best error f - f* at each checkpoint.
+    targets:
+        None  - the DES paper definition (p. 93): per function and dimension, targets from
+                paper_targets() between the lowest and the highest error of all algorithms in
+                errors_per_alg, in all runs and at all checkpoints. The result depends on which
+                algorithms are compared.
+        array - the same error targets for every function.
+    Errors are floored at ERROR_FLOOR. The curve of a function is the mean over its runs and
+    targets; the curve of a group is the mean over its functions (each function weighs the same).
+
+    Returns curves[i][n_dims][pset_idx], an array with one value per checkpoint.
+    """
+    curves = [{n_dims: [] for n_dims in dims} for _ in errors_per_alg]
+    for n_dims in dims:
+        for pset_name in pset_names:
+            tables = [errors[n_dims][pset_name] for errors in errors_per_alg]
+            fns = np.unique(np.concatenate([table[:, 0] for table in tables]))
+            per_fn = np.zeros((len(tables), len(fns), len(BUDGET_FRACTIONS)))
+            for j, fn in enumerate(fns):
+                runs = [np.maximum(t[t[:, 0] == fn, 2:], ERROR_FLOOR) for t in tables]
+                if targets is None:
+                    everything = np.concatenate(runs)
+                    fn_targets = paper_targets(everything.min(), everything.max())
+                else:
+                    fn_targets = np.asarray(targets)
+                for i, run_errors in enumerate(runs):
+                    # an algorithm without runs of fn (missing file) counts as hitting nothing
+                    if len(run_errors):
+                        per_fn[i, j] = problem_curve(run_errors, fn_targets)
+            # no results at all for the group: a 0 line instead of the NaN of an empty mean
+            group = per_fn.mean(axis=1) if len(fns) else per_fn.sum(axis=1)
+            for i, curve in enumerate(group):
+                curves[i][n_dims].append(curve)
+    return curves
 
 
 CURVE_STYLES = [
@@ -146,14 +191,13 @@ CURVE_STYLES = [
 ]
 
 
-def plot_ecdf(hits_per_alg, pset_names, budget_per_dim, labels, path="ecdf.png"):
+def plot_ecdf(curves, pset_names, budget_per_dim, labels, path="ecdf.png", title=None):
     """Grid of ECDF plots: rows = function groups, columns = dimensions, one curve per algorithm.
 
-    hits_per_alg[i][n_dims][pset_idx] is a list of hit_evals arrays, one per (function, run),
-    for the algorithm labels[i].
+    curves[i][n_dims][pset_idx]: ECDF of the algorithm labels[i] at each BUDGET_FRACTIONS
+    checkpoint (see ecdf_curves).
     """
-    # list of keys in dict, very clever
-    dims = list(hits_per_alg[0])
+    dims = list(curves[0])
     n_rows, n_cols = len(pset_names), len(dims)
     fig, axes = plt.subplots(
         n_rows,
@@ -165,16 +209,15 @@ def plot_ecdf(hits_per_alg, pset_names, budget_per_dim, labels, path="ecdf.png")
     )
     # Like in the DES paper: despite the "log10" label the x axis is linear in the budget,
     # x = log10(budget_per_dim) * fraction, so x = 4 is the full budget and x = 0.4 is 10% of it.
-    evals_per_dim_grid = BUDGET_FRACTIONS * budget_per_dim
     x_grid = np.log10(budget_per_dim) * BUDGET_FRACTIONS
 
     for col, n_dims in enumerate(dims):
         for row, pset_name in enumerate(pset_names):
             ax = axes[row, col]
-            for i, (hits, label) in enumerate(zip(hits_per_alg, labels, strict=True)):
+            for i, (alg_curves, label) in enumerate(zip(curves, labels, strict=True)):
                 ax.plot(
                     x_grid,
-                    ecdf(hits[n_dims][row], evals_per_dim_grid, n_dims),
+                    alg_curves[n_dims][row],
                     markersize=4,
                     lw=1.8,
                     label=label,
@@ -190,15 +233,27 @@ def plot_ecdf(hits_per_alg, pset_names, budget_per_dim, labels, path="ecdf.png")
             if row == n_rows - 1:
                 ax.set_xlabel("log10 of (f-evals / dimension)")
 
+    # title (optional) on top, the legend below it, the plots below the legend
+    top = 1.0
+    if title is not None:
+        fig.suptitle(title, y=top, va="top", fontsize=10)
+        top -= 0.25 / fig.get_figheight()
     handles, legend_labels = axes[0, 0].get_legend_handles_labels()
-    fig.legend(handles, legend_labels, loc="upper center", ncol=len(labels), frameon=False)
-    fig.tight_layout(rect=(0, 0, 1, 0.97))
+    fig.legend(
+        handles,
+        legend_labels,
+        loc="upper center",
+        bbox_to_anchor=(0.5, top),
+        ncol=len(labels),
+        frameon=False,
+    )
+    fig.tight_layout(rect=(0, 0, 1, top - 0.3 / fig.get_figheight()))
     fig.savefig(path, dpi=200)
     plt.close(fig)
 
 
 def results_file(results_dir, n_dims, pset_name, alg) -> Path:
-    """Result file of one (dimension, function group, algorithm): one line of hit_evals per run."""
+    """Result file of one (dimension, function group, algorithm): one line per run."""
     name = f"D{n_dims}_{pset_name}_{alg}.txt".replace(":", "").replace(" ", "_")
     return Path(results_dir) / name
 
@@ -221,17 +276,6 @@ def _load_checkpoint_errors(results_dir, dims, pset_names, alg):
     return errors
 
 
-def _best_found_errors(errors_per_alg, n_dims):
-    """fn -> smallest error ever reached on fn in n_dims, over all algorithms and runs."""
-    best = {}
-    for errors in errors_per_alg:
-        for rows in errors[n_dims].values():
-            for row in rows:
-                fn = int(row[0])
-                best[fn] = min(best.get(fn, np.inf), float(np.min(row[2:])))
-    return best
-
-
 # <project>/results, independent of the current working directory
 DEFAULT_RESULTS_DIR = Path(
     os.environ.get("PYDES_RESULTS_DIR", Path(__file__).resolve().parents[2] / "results")
@@ -251,35 +295,16 @@ def plot_ecdf_from_experiments_results(
     algs=("des", "csa", "csa_off50"),
     labels=("DES", "DES + CSA", "DES + CSA off-50"),
     targets=None,
-    reference="optimum",
     path="ecdf.png",
+    title=None,
 ):
     """Load the result files written by generate_ecdf_data() and plot them with plot_ecdf.
 
-    reference:
-        "optimum"    - error = f - f*, f* the known optimum of the CEC function (100 * fn).
-        "best_found" - error = f - f_best, f_best the best value found on that function and
-                       dimension by any of `algs` in any run (one common reference for all of
-                       them), so a target is "how close to the best known result".
-    targets: error targets, default make_targets().
+    targets: None - targets of the DES paper, per function, between the lowest and the highest
+    error of `algs` (see ecdf_curves); an array - the same error targets f - f* for every function.
     """
     if not Path(results_dir).is_dir():
         raise FileNotFoundError(f"results directory {Path(results_dir).resolve()} does not exist")
-    if reference not in ("optimum", "best_found"):
-        raise ValueError(f"unknown reference {reference!r}")
-    targets = make_targets() if targets is None else np.asarray(targets)
     errors_per_alg = [_load_checkpoint_errors(results_dir, dims, pset_names, alg) for alg in algs]
-
-    hits_per_alg = [{n_dims: [] for n_dims in dims} for _ in algs]
-    for n_dims in dims:
-        best = _best_found_errors(errors_per_alg, n_dims) if reference == "best_found" else {}
-        for errors, hits in zip(errors_per_alg, hits_per_alg, strict=True):
-            for pset_name in pset_names:
-                rows = errors[n_dims][pset_name]
-                errs = rows[:, 2:]
-                if reference == "best_found":
-                    errs = errs - np.array([[best[int(fn)]] for fn in rows[:, 0]])
-                runs = hits_from_checkpoint_errors(errs, targets, budget_per_dim * n_dims)
-                # plot_ecdf can't handle an empty list: one run that hit nothing gives a 0 line
-                hits[n_dims].append(runs or [np.full(len(targets), np.inf)])
-    plot_ecdf(hits_per_alg, list(pset_names), budget_per_dim, labels=labels, path=path)
+    curves = ecdf_curves(errors_per_alg, dims, pset_names, targets)
+    plot_ecdf(curves, list(pset_names), budget_per_dim, labels=labels, path=path, title=title)
