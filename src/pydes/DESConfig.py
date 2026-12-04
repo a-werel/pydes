@@ -31,6 +31,9 @@ class DESConfig:
     log_buffer_size: int | None = (
         None  # size of the log buffers, default budget // (population_size + 1)
     )
+    # True: fitness_fn takes a (k, N) array of individuals (rows) and returns k values, so a
+    # whole population is evaluated in one call (much faster for batch benchmarks like cecpy)
+    vectorized: bool = False
     stop_fitness: float = -np.inf
     lamarckism: bool = False
     # Obiekt konfigurator sposobu

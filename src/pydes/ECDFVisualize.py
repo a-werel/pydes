@@ -6,9 +6,21 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 
+class AllTargetsHit(Exception):
+    """Raised by TargetRecorder(stop_when_all_hit=True): nothing more to record, end the run."""
+
+
 class TargetRecorder:
-    def __init__(self, fitness_fn, f_global, targets):
+    """Wraps a fitness function and records after how many evaluations each target was hit.
+
+    __call__(x) evaluates one point; evaluate_batch(X) evaluates rows of X with one call to
+    batch_fn and records exactly the same evaluation indices as calling __call__ row by row.
+    """
+
+    def __init__(self, fitness_fn, f_global, targets, batch_fn=None, stop_when_all_hit=False):
         self.fitness_fn, self.f_global, self.targets = fitness_fn, f_global, targets
+        self.batch_fn = batch_fn
+        self.stop_when_all_hit = stop_when_all_hit
         self.n_evals = 0
         self.best_error = np.inf
         self.hit_evals = np.full(len(targets), np.inf)
@@ -21,7 +33,29 @@ class TargetRecorder:
             self.best_error = error
             newly_hit = (error <= self.targets) & np.isinf(self.hit_evals)
             self.hit_evals[newly_hit] = self.n_evals
+            self._check_all_hit()
         return f
+
+    def evaluate_batch(self, X):
+        assert self.batch_fn is not None, "evaluate_batch needs batch_fn"
+        f =np.asarray(self.batch_fn(X), dtype=float)
+        # best error so far after each evaluation of the batch (non-increasing)
+        running_best = np.minimum.accumulate(np.minimum(f - self.f_global, self.best_error))
+        pending = np.isinf(self.hit_evals)
+        if np.any(pending):
+            # first index with running_best <= target, via searchsorted on the non-decreasing -running_best
+            first = np.searchsorted(-running_best, -self.targets[pending], side="left")
+            hit = first < len(f)
+            idx = np.flatnonzero(pending)[hit]
+            self.hit_evals[idx] = self.n_evals + first[hit] + 1
+        self.n_evals += len(f)
+        self.best_error = float(running_best[-1]) if len(f) else self.best_error
+        self._check_all_hit()
+        return f
+
+    def _check_all_hit(self):
+        if self.stop_when_all_hit and not np.any(np.isinf(self.hit_evals)):
+            raise AllTargetsHit
 
 
 # CEC checkpoints: fractions of the budget at which the ECDF is evaluated (as in the DES paper)
@@ -37,15 +71,23 @@ def ecdf(hits, evals_per_dim_grid, n_dims):
     return np.array([(np.sum(times <= t) / len(times)) for t in evals_per_dim_grid])
 
 
-def plot_ecdf(
-    hits_first, hits_second, pset_names, budget_per_dim, labels=("DES", "CMA-ES"), path="ecdf.png"
-):
-    """Grid of ECDF plots: rows = function groups, columns = dimensions.
+CURVE_STYLES = [
+    dict(color="tab:blue", marker="s", ls="-"),
+    dict(color="tab:orange", marker="o", ls="--", markerfacecolor="white"),
+    dict(color="tab:green", marker="^", ls="-."),
+    dict(color="tab:red", marker="D", ls=":"),
+    dict(color="tab:purple", marker="v", ls="-", markerfacecolor="white"),
+]
 
-    hits_*[n_dims][pset_idx] is a list of hit_evals arrays, one per (function, run).
+
+def plot_ecdf(hits_per_alg, pset_names, budget_per_dim, labels, path="ecdf.png"):
+    """Grid of ECDF plots: rows = function groups, columns = dimensions, one curve per algorithm.
+
+    hits_per_alg[i][n_dims][pset_idx] is a list of hit_evals arrays, one per (function, run),
+    for the algorithm labels[i].
     """
     # list of keys in dict, very clever
-    dims = list(hits_first)
+    dims = list(hits_per_alg[0])
     n_rows, n_cols = len(pset_names), len(dims)
     fig, axes = plt.subplots(
         n_rows,
@@ -63,26 +105,15 @@ def plot_ecdf(
     for col, n_dims in enumerate(dims):
         for row, pset_name in enumerate(pset_names):
             ax = axes[row, col]
-            ax.plot(
-                x_grid,
-                ecdf(hits_first[n_dims][row], evals_per_dim_grid, n_dims),
-                color="tab:blue",
-                marker="s",
-                markersize=4,
-                lw=1.8,
-                label=labels[0],
-            )
-            ax.plot(
-                x_grid,
-                ecdf(hits_second[n_dims][row], evals_per_dim_grid, n_dims),
-                color="tab:orange",
-                marker="o",
-                markersize=4,
-                markerfacecolor="white",
-                lw=1.8,
-                ls="--",
-                label=labels[1],
-            )
+            for i, (hits, label) in enumerate(zip(hits_per_alg, labels, strict=True)):
+                ax.plot(
+                    x_grid,
+                    ecdf(hits[n_dims][row], evals_per_dim_grid, n_dims),
+                    markersize=4,
+                    lw=1.8,
+                    label=label,
+                    **CURVE_STYLES[i % len(CURVE_STYLES)],
+                )
             ax.set_ylim(-0.02, 1.02)
             ax.set_yticks([0.0, 0.2, 0.4, 0.6, 0.8, 1.0])
             ax.grid(alpha=0.3)
@@ -100,16 +131,19 @@ def plot_ecdf(
     plt.close(fig)
 
 
-def _load_hits(results_dir, dims, pset_names, alg, n_targets):
-    """hits[n_dims][pset_idx] -> list of hit_evals arrays (one per run), read from result files.
+def results_file(results_dir, n_dims, pset_name, alg) -> Path:
+    """Result file of one (dimension, function group, algorithm): one line of hit_evals per run."""
+    name = f"D{n_dims}_{pset_name}_{alg}.txt".replace(":", "").replace(" ", "_")
+    return Path(results_dir) / name
 
-    File names follow main(): D{n_dims}_{pset_name}_{alg}.txt with spaces replaced by "_".
-    """
+
+def _load_hits(results_dir, dims, pset_names, alg, n_targets):
+    """hits[n_dims][pset_idx] -> list of hit_evals arrays (one per run), read from result files."""
     hits = {}
     for n_dims in dims:
         hits[n_dims] = []
         for pset_name in pset_names:
-            file = Path(results_dir) / f"D{n_dims}_{pset_name}_{alg}.txt".replace(" ", "_")
+            file = results_file(results_dir, n_dims, pset_name, alg)
             if file.exists() and file.stat().st_size > 0:
                 runs = list(np.loadtxt(file, ndmin=2))
             else:
@@ -132,19 +166,18 @@ def plot_ecdf_from_experiments_results(
     dims=(10, 30, 50, 100),
     pset_names=(
         "F1-F3 (unimodal)",
-        "F4-F9 (multimodal)",
-        "F10-F19 (hybrid)",
-        "F20-F29 (composition)",
+        "F4-F10 (multimodal)",
+        "F11-F20 (hybrid)",
+        "F21-F30 (composition)",
     ),
     budget_per_dim=10000,
-    algs=("des", "cma"),
-    labels=("DES", "CMA-ES"),
+    algs=("des", "csa", "csa_off50"),
+    labels=("DES", "DES + CSA", "DES + CSA off-50"),
     n_targets=51,
     path="ecdf.png",
 ):
     """Load the result files written by main() and plot them with plot_ecdf."""
     if not Path(results_dir).is_dir():
         raise FileNotFoundError(f"results directory {Path(results_dir).resolve()} does not exist")
-    hits_first = _load_hits(results_dir, dims, pset_names, algs[0], n_targets)
-    hits_second = _load_hits(results_dir, dims, pset_names, algs[1], n_targets)
-    plot_ecdf(hits_first, hits_second, list(pset_names), budget_per_dim, labels=labels, path=path)
+    hits_per_alg = [_load_hits(results_dir, dims, pset_names, alg, n_targets) for alg in algs]
+    plot_ecdf(hits_per_alg, list(pset_names), budget_per_dim, labels=labels, path=path)

@@ -88,7 +88,10 @@ class ConstraintHandler:
         span = self.upper - self.lower
 
         def one_pass(v):
-
+            # fast path: the float modulo over the whole population is the expensive part and
+            # is a no-op when every point is feasible (the usual case once the run converges)
+            if not (np.any(v < lower) or np.any(v > upper)):
+                return v
             v = np.where(v < lower, lower + np.abs(lower - v) % span, v)
             v = np.where(v > upper, upper - np.abs(upper - v) % span, v)
             return v

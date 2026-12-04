@@ -67,6 +67,7 @@ class DES:
         self.max_ft = float(config.max_ft)
         self.max_stalled_generations = int(config.max_stalled_generations)
         self.stop_fitness = float(config.stop_fitness)
+        self.vectorized = bool(config.vectorized)
         self.lamarckism = bool(config.lamarckism)
         self.bchm_config = config.bchm_config
         # Boundary constraint handling (also validates lower < upper)
@@ -112,9 +113,13 @@ class DES:
 
         fitness = np.full(population.shape[0], self.max_x, dtype=population.dtype)
         if np.any(eval_mask):
-            # axis=1 -> fitness_fn receives each row (one individual, shape (N,))
-            # apply_along_axis fails on 0 rows - hence the guard
-            fitness[eval_mask] = np.apply_along_axis(fitness_fn, 1, population[eval_mask])
+            if self.vectorized:
+                # one call for all evaluated rows, shape (k, N) -> (k,)
+                fitness[eval_mask] = np.asarray(fitness_fn(population[eval_mask]))
+            else:
+                # axis=1 -> fitness_fn receives each row (one individual, shape (N,))
+                # apply_along_axis fails on 0 rows - hence the guard
+                fitness[eval_mask] = np.apply_along_axis(fitness_fn, 1, population[eval_mask])
 
         num_evaled = int(np.sum(eval_mask))
         return fitness, num_evaled
@@ -124,7 +129,12 @@ class DES:
     ) -> tuple[NDArray, NDArray]:
         in_bounds = np.all((specimen >= self.lower) & (specimen <= self.upper))
         do_eval = in_bounds & (n_evals < self.budget)
-        val = fitness_fn(specimen) if do_eval else self.max_x
+        if not do_eval:
+            val = self.max_x
+        elif self.vectorized:
+            val = np.asarray(fitness_fn(specimen[np.newaxis, :]))[0]
+        else:
+            val = fitness_fn(specimen)
         return val
 
     def _make_logs(self):

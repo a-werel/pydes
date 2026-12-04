@@ -1,18 +1,24 @@
+import contextlib
 import multiprocessing as mp
 import os
+import time
 
 import cma
 import numpy as np
 from numpy.typing import NDArray
-from opfunu.cec_based import cec2017
 
+from pydes.CECProblem import CECProblem
 from pydes.DES import DES
 from pydes.DESConfig import DESConfig
 from pydes.ECDFVisualize import (
     DEFAULT_RESULTS_DIR,
+    AllTargetsHit,
     TargetRecorder,
     plot_ecdf_from_experiments_results,
+    results_file,
 )
+from pydes.SphereAdapter import SphereAdapter
+from pydes.SphereAdapterConfig import SphereAdapterConfig
 
 DES_EPSILON = 1e-6  # ε from the DES paper appendix
 SEED = 2137
@@ -34,12 +40,29 @@ def make_targets(n_targets=51, log_max=2.0, log_min=-8.0, power=2.0) -> NDArray:
 
 TARGETS = make_targets()
 
-PSET_NAMES = [
-    "F1-F3 (unimodal)",
-    "F4-F9 (multimodal)",
-    "F10-F19 (hybrid)",
-    "F20-F29 (composition)",
-]
+# Official CEC2017 groups (cecpy numbering, F2 kept)
+PSETS = {
+    "F1-F3 (unimodal)": range(1, 4),
+    "F4-F10 (multimodal)": range(4, 11),
+    "F11-F20 (hybrid)": range(11, 21),
+    "F21-F30 (composition)": range(21, 31),
+}
+PSET_NAMES = list(PSETS)
+
+# DES variants compared in the ECDFs: name -> factory of the F adapter (None = canonical DES)
+DES_VARIANTS = {
+    "des": lambda: None,
+    "csa": lambda: SphereAdapter(SphereAdapterConfig()),
+    # "early stopping": CSA frozen for good after 50 generations without improvement of best f
+    "csa_off50": lambda: SphereAdapter(
+        SphereAdapterConfig(stagnation_generations=50, reenable_on_progress=False)
+    ),
+}
+VARIANT_LABELS = {
+    "des": "DES",
+    "csa": "DES + CSA",
+    "csa_off50": "DES + CSA off-50",  # CSA frozen after 50 generations without progress
+}
 
 
 def run_cmaes(problem, budget, popsize, seed) -> NDArray:
@@ -71,10 +94,19 @@ def write_cmaes_results(problem, budget, popsize, seed, filename):
         np.savetxt(f, hits[np.newaxis, :])
 
 
-def run_des(problem, budget, popsize, seed) -> NDArray:
-    """One DES run. Returns after how many evaluations each target was reached."""
+def run_des(problem, budget, popsize, seed, variant="des") -> NDArray:
+    """One DES run (variant from DES_VARIANTS). Returns after how many evaluations each target
+    was reached (inf = never)."""
     rng = np.random.default_rng(seed)
-    recorder = TargetRecorder(problem.evaluate, problem.f_global, TARGETS)
+    # vectorized: the whole population goes to cecpy in one call; the run ends as soon as
+    # every target is hit (the ECDF can't change any more after that)
+    recorder = TargetRecorder(
+        problem.evaluate,
+        problem.f_global,
+        TARGETS,
+        batch_fn=problem.evaluate_batch,
+        stop_when_all_hit=True,
+    )
     lb, ub = problem.lb, problem.ub
     n_dims = len(lb)
     # DES paper, Section VI: λ = 4n (mu = λ/2, c_c, c_d, c_ε, H are DESConfig defaults)
@@ -87,111 +119,67 @@ def run_des(problem, budget, popsize, seed) -> NDArray:
         budget=budget,
         population_size=popsize,
         epsilon=DES_EPSILON,
+        vectorized=True,
     )
-    des = DES(config, seed)
+    des = DES(config, seed, f_adapter=DES_VARIANTS[variant]())
     population = rng.uniform(lb, ub, size=(popsize, n_dims))
-    des.optimize(population, recorder, seed)
+    with contextlib.suppress(AllTargetsHit):
+        des.optimize(population, recorder.evaluate_batch, seed)
     return recorder.hit_evals
 
 
-def write_des_results(problem, budget, popsize, seed, filename):
-    hits = run_des(problem, budget, popsize, seed)
-    with open(DEFAULT_RESULTS_DIR / filename, "a") as f:
-        np.savetxt(f, hits[np.newaxis, :])
+def _run_task(task):
+    """Worker: one run of one variant. Returns the task and its hits; the main process writes."""
+    fn, n_dims, pset_name, variant, seed = task
+    start = time.perf_counter()
+    hits = run_des(CECProblem(fn, n_dims), BUDGET_PER_DIM * n_dims, None, seed, variant)
+    return task, hits, time.perf_counter() - start
 
 
-def generate_ecdf_data():
-    cec_pset_1 = [cec2017.F12017, cec2017.F22017, cec2017.F32017]
-    cec_pset_2 = [
-        cec2017.F42017,
-        cec2017.F52017,
-        cec2017.F62017,
-        cec2017.F72017,
-        cec2017.F82017,
-        cec2017.F92017,
+def make_tasks(dims=DIMS, n_runs=N_RUNS, variants=tuple(DES_VARIANTS)):
+    """(fn, n_dims, pset_name, variant, seed) for every run, the longest first (large dimension,
+    then hybrid/composition functions) so that no long run is left trailing at the end."""
+    tasks = [
+        (fn, n_dims, pset_name, variant, SEED + run)  # the same seeds for every variant
+        for n_dims in dims
+        for pset_name, fns in PSETS.items()
+        for fn in fns
+        for variant in variants
+        for run in range(n_runs)
     ]
-    cec_pset_3 = [
-        cec2017.F102017,
-        cec2017.F112017,
-        cec2017.F122017,
-        cec2017.F132017,
-        cec2017.F142017,
-        cec2017.F152017,
-        cec2017.F162017,
-        cec2017.F172017,
-        cec2017.F182017,
-        cec2017.F192017,
-    ]
-    cec_pset_4 = [
-        cec2017.F202017,
-        cec2017.F212017,
-        cec2017.F222017,
-        cec2017.F232017,
-        cec2017.F242017,
-        cec2017.F252017,
-        cec2017.F262017,
-        cec2017.F272017,
-        cec2017.F282017,
-        cec2017.F292017,
-    ]
-    cec_psets = [cec_pset_1, cec_pset_2, cec_pset_3, cec_pset_4]
+    return sorted(tasks, key=lambda t: (-t[1], -t[0]))
 
-    DEFAULT_RESULTS_DIR.mkdir(exist_ok=True)
 
-    def report_error(error):
-        # apply_async swallows worker exceptions unless an error_callback is given
-        print(f"task failed: {error!r}", flush=True)
-
-    # hit_history[n_dims][pset_idx] -> list of hit_evals arrays, one per (function, run)
-    p = mp.Pool(N_WORKERS)
-    print(f"running on {N_WORKERS} workers, saving to {DEFAULT_RESULTS_DIR}", flush=True)
-    # largest dimension first: the longest runs start early instead of trailing at the end
-    for n_dims in sorted(DIMS, reverse=True):
-        budget = BUDGET_PER_DIM * n_dims
-        for pset_idx, cec_pset in enumerate(cec_psets):
-            for cec_problem in cec_pset:
-                problem = cec_problem(n_dims)
-                for run in range(N_RUNS):
-                    seed = SEED + run  # independent runs
-                    p.apply_async(
-                        write_des_results,
-                        [
-                            problem,
-                            budget,
-                            None,  # DES picks λ = 4n itself
-                            seed,
-                            str("D" + str(n_dims) + "_" + PSET_NAMES[pset_idx] + "_des" + ".txt")
-                            .replace(":", "")
-                            .replace(" ", "_"),
-                        ],
-                        callback=lambda _, n_dims=n_dims, problem=problem, run=run: print(
-                            f"D={n_dims} {problem.name} iteration {run} des: done", flush=True
-                        ),
-                        error_callback=report_error,
-                    )
-                    p.apply_async(
-                        write_cmaes_results,
-                        [
-                            problem,
-                            budget,
-                            None,  # CMA-ES default λ = 4 + floor(3 ln n)
-                            seed,
-                            str("D" + str(n_dims) + "_" + PSET_NAMES[pset_idx] + "_cma" + ".txt")
-                            .replace(":", "")
-                            .replace(" ", "_"),
-                        ],
-                        callback=lambda _, n_dims=n_dims, problem=problem, run=run: print(
-                            f"D={n_dims} {problem.name} iteration {run} cma: done", flush=True
-                        ),
-                        error_callback=report_error,
-                    )
-    p.close()
-    p.join()
+def generate_ecdf_data(results_dir=DEFAULT_RESULTS_DIR, tasks=None, n_workers=N_WORKERS):
+    tasks = make_tasks() if tasks is None else tasks
+    results_dir.mkdir(parents=True, exist_ok=True)
+    print(f"{len(tasks)} runs on {n_workers} workers, saving to {results_dir}", flush=True)
+    start = time.perf_counter()
+    with mp.Pool(n_workers) as pool:
+        # imap_unordered: a failing run raises here instead of being lost silently, and every
+        # result is written as soon as it arrives (only this process writes the files)
+        for done, (task, hits, seconds) in enumerate(pool.imap_unordered(_run_task, tasks), 1):
+            fn, n_dims, pset_name, variant, seed = task
+            with open(results_file(results_dir, n_dims, pset_name, variant), "a") as f:
+                np.savetxt(f, hits[np.newaxis, :])
+            print(
+                f"[{done}/{len(tasks)}, {time.perf_counter() - start:.0f}s] D={n_dims} F{fn} "
+                f"{variant} seed={seed}: {seconds:.1f}s",
+                flush=True,
+            )
 
 
 def main():
     generate_ecdf_data()
-    plot_ecdf_from_experiments_results(path=DEFAULT_RESULTS_DIR / "ecdf.png")
+    plot_ecdf_from_experiments_results(
+        path=DEFAULT_RESULTS_DIR / "ecdf.png",
+        dims=tuple(DIMS),
+        pset_names=tuple(PSET_NAMES),
+        budget_per_dim=BUDGET_PER_DIM,
+        algs=tuple(DES_VARIANTS),
+        labels=tuple(VARIANT_LABELS[v] for v in DES_VARIANTS),
+        n_targets=len(TARGETS),
+    )
 
 
 if __name__ == "__main__":
