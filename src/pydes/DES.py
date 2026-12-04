@@ -63,6 +63,9 @@ class DES:
         )
 
         self.initial_ft = float(config.initial_ft)
+        self.min_ft = float(config.min_ft)
+        self.max_ft = float(config.max_ft)
+        self.max_stalled_generations = int(config.max_stalled_generations)
         self.stop_fitness = float(config.stop_fitness)
         self.lamarckism = bool(config.lamarckism)
         self.bchm_config = config.bchm_config
@@ -337,6 +340,10 @@ class DES:
             )
         else:
             ft_for_offspring = sampling_ft
+        # Safeguard: an adapted F must stay finite and within [min_ft, max_ft]
+        if not math.isfinite(float(ft_for_offspring)):
+            ft_for_offspring = sampling_ft
+        ft_for_offspring = min(self.max_ft, max(self.min_ft, float(ft_for_offspring)))
 
         # Sampling from history (lines 14-15): τ1, τ2, τ3 independent.
         # As in DES.R, the slot written in this iteration can also be drawn.
@@ -477,6 +484,7 @@ class DES:
         state = self.initialize(seed, population, fitness_fn)
         total_steps_in_restarts = 0
         initial_fitness_pending = True
+        stalled_generations = 0  # generations in a row without a single evaluated point
         while not self.stop(state, total_steps_in_restarts, max_iter):
             if state.stop_reached and (state.n_evals < self.budget):
                 self.rng = np.random.default_rng(seed)
@@ -493,6 +501,11 @@ class DES:
                     n_evals=n_evals,
                 )
             population, state = self.ask(state)
+            # Safeguard: a non-finite population is never evaluated, so n_evals would stop
+            # growing and the loop below would never end
+            if not np.all(np.isfinite(population)):
+                break
+            evals_before = state.n_evals
             if state.iteration == 0:
                 fitness = state.fitness
                 if initial_fitness_pending:
@@ -502,6 +515,10 @@ class DES:
                 fitness, _ = self._evaluate_population(population, state.n_evals, fitness_fn)
             state = self.tell(population, fitness, state)
             total_steps_in_restarts += 1
+            # Safeguard: stop if nothing could be evaluated for too long (budget never used up)
+            stalled_generations = stalled_generations + 1 if state.n_evals == evals_before else 0
+            if stalled_generations >= self.max_stalled_generations:
+                break
         return state.best_fitness, state.best_individual
 
     def stop(self, state: DESState, total_steps_in_restarts: int, max_iter: int | None = None):

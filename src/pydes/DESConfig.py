@@ -12,6 +12,14 @@ class DESConfig:
     lower_bounds: NDArray
     upper_bounds: NDArray
     initial_ft: float = 1.0
+    # Safeguards for an adapted F: F is clipped to [min_ft, max_ft]; a non-finite F from an
+    # adapter keeps the previous value. Far outside normal values, they only prevent
+    # overflow of the F-normalized archive (x / F) and NaN populations.
+    min_ft: float = 1e-100
+    max_ft: float = 1e100
+    # optimize() stops if no point could be evaluated for this many generations in a row
+    # (e.g. the whole population infeasible); otherwise the budget is never used up.
+    max_stalled_generations: int = 100
     budget: int | None = None  # default: 10000*N
     population_size: int | None = None  # default 4*N
     selection_size: int | None = None  # default floor(population_size/2)
