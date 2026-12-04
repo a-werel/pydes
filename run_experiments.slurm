@@ -30,19 +30,27 @@ cd "$SLURM_SUBMIT_DIR"             # katalog projektu, z którego zrobiono sbatc
 # cecpy (benchmark CEC2017 w C++) jest na PyPI tylko jako źródła i kompiluje się przy
 # pierwszej instalacji - wymaga g++ >= 14 (C++23). Najlepiej raz zrobić `uv sync` na węźle
 # logowania (ewentualnie po `module load gcc`), wtedy tutaj nic się już nie kompiluje.
-if ! uv run --frozen python -c "import cecpy" >/dev/null 2>&1; then
+if ! uv run --frozen --no-editable python -c "import cecpy" >/dev/null 2>&1; then
     gxx_major=$("${CXX:-g++}" -dumpversion | cut -d. -f1)
     if [ "$gxx_major" -lt 14 ]; then
         echo "cecpy nie jest zainstalowany, a ${CXX:-g++} ma wersję $gxx_major (potrzebna >= 14)." >&2
         echo "Załaduj nowszy kompilator (np. module load gcc) i zrób uv sync przed sbatch." >&2
         exit 1
     fi
-    uv sync --frozen
+fi
+
+# --no-editable: pydes instalowany jako zwykła kopia w .venv (jak cecpy), a nie jako ścieżka
+# w pliku pydes.pth - ta ścieżka nie działa na węzłach obliczeniowych (ModuleNotFoundError: pydes).
+# Kopia jest odświeżana przy każdym uruchomieniu, więc zawsze odpowiada aktualnemu kodowi z src/.
+uv sync --frozen --no-editable
+if ! uv run --frozen --no-editable python -c "import pydes, cecpy"; then
+    echo "Nie da się zaimportować pydes/cecpy na węźle $(hostname)." >&2
+    exit 1
 fi
 
 echo "Start: $(date), węzeł: $(hostname), CPU: $SLURM_CPUS_PER_TASK"
 
 # Uruchamia main() z src/pydes/__init__.py (entry point "pydes" z pyproject.toml)
-uv run pydes
+uv run --frozen --no-editable pydes
 
 echo "Koniec: $(date)"
