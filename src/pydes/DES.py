@@ -168,6 +168,8 @@ class DES:
         n_evals: int = 0,
     ) -> DESState:
         population = self._validate_population(population)
+        # why do we need to use it inside initialize and initialize for ask tell if we are already doing it
+        # in the constructor?
         self.rng = np.random.default_rng(seed)
         fields = self._initial_state_fields(seed)
         fitness, num_evaluated = self._evaluate_population(population, n_evals, fitness_fn)
@@ -193,7 +195,7 @@ class DES:
             **fields,
         )
 
-    def initialize_for_ask_tell(self, seed: int) -> DESState:
+    def initialize_for_ask_tell(self, seed: int, population: NDArray) -> DESState:
         self.rng = np.random.default_rng(seed)
         fields = self._initial_state_fields(seed)
         ft_log, value_log, mean_log, best_val_log, worst_val_log = self._make_logs()
@@ -212,6 +214,8 @@ class DES:
             mean_log=mean_log,
             best_val_log=best_val_log,
             worst_val_log=worst_val_log,
+            population=population,
+            population_repaired=population,
             **fields,
         )
 
@@ -265,7 +269,7 @@ class DES:
 
         return state
 
-    def _generate_new_population(self, state: DESState) -> DESState:
+    def _generate_new_population(self, state: DESState, next_ft: float | None = None) -> DESState:
         # Where should Ft adaptaion happen?
 
         mu, lam, H = self.selection_size, self.population_size, self.history_size
@@ -282,15 +286,16 @@ class DES:
         history = state.history.copy()
         # Watch out in out Ft adaptation, this is a compromise
         # It has to be tested because we may want to remove it
-        history[head] = selected_points / state.ft
+        history[head] = selected_points
 
         # m(t+1) - unweighted mean of the mu best (Fig. 4, line 6)
         old_mean = state.new_mean
         new_mean = np.mean(selected_points, axis=0)
+        dataclasses.replace(state, new_mean=new_mean)
 
         # Δ(t) = m(t+1) - m(t) (line 7)
         # Watch out here too
-        shift = (new_mean - old_mean) / state.ft
+        shift = new_mean - old_mean
         shift_history = state.shift_history.copy()
         shift_history[head] = shift
 
@@ -321,13 +326,14 @@ class DES:
         # Difference vectors d (lines 16-18)
         diffs = (
             math.sqrt(cd / 2) * (history[tau1, j] - history[tau1, k])
-            + math.sqrt(cd) * shift_noise[:, None] * shift_history[tau2]
-            + math.sqrt(1 - cd) * path_noise[:, None] * path_history[tau3]
+            + math.sqrt(cd) * shift_noise[:, np.newaxis] * shift_history[tau2]
+            + math.sqrt(1 - cd) * path_noise[:, np.newaxis] * path_history[tau3]
         )
 
         # New population (lines 19-20)
         epsilon_t = self.epsilon * (1 - self.epsilon_decay) ** (iteration / 2)
-        population = new_mean + state.ft * diffs + epsilon_t * noise
+        ft_for_offspring = state.ft if next_ft is None else next_ft
+        population = new_mean + ft_for_offspring * diffs + epsilon_t * noise
 
         # we really need a handle method that will do it automatically
         repaired_population = self.constraint_handler.repair(population)
@@ -350,6 +356,7 @@ class DES:
             ft_history=ft_history,
             hist_head=state.hist_head + 1,
             iteration=iteration,
+            ft=np.asarray(ft_for_offspring, self.dtype),
             counter_repaired=counter_repaired,
             diffs=diffs,
         )
@@ -377,8 +384,10 @@ class DES:
 
     def ask(self, state: DESState) -> tuple[NDArray, DESState]:
         return state.population, state
-
-    def tell(self, population: NDArray, fitness: NDArray, state: DESState) -> DESState:
+    
+    def tell(
+        self, population: NDArray, fitness: NDArray, state: DESState, next_ft: float | None = None
+    ) -> DESState:
         population = np.asarray(population, self.dtype)
         fitness = np.asarray(fitness, self.dtype)
         budget_left = max(self.budget - state.n_evals, 0)
@@ -429,12 +438,15 @@ class DES:
         )
         stop = bool(state.best_fitness <= self.stop_fitness)
 
-        state = self._generate_new_population(state)
+        state = self._generate_new_population(state, next_ft=next_ft)
         return dataclasses.replace(state, evaluated=np.asarray(True), stop_reached=stop)
 
     def optimize(
         self, population: NDArray, fitness_fn: Callable, seed: int, max_iter: int | None = None
     ):
+        """
+        Returns: (best_fitness, best_individual)
+        """
         state = self.initialize(seed, population, fitness_fn)
         total_steps_in_restarts = 0
         initial_fitness_pending = True
@@ -475,6 +487,7 @@ def create_des_optimizer(
     n_dims: int,
     lower_bounds: NDArray,
     upper_bounds: NDArray,
+    seed: int,
     **kwargs,
 ) -> DES:
     """Convenience function creating a DES optimizer."""
@@ -484,4 +497,4 @@ def create_des_optimizer(
         upper_bounds=upper_bounds,
         **kwargs,
     )
-    return DES(config)
+    return DES(config, seed)
