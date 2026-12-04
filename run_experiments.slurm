@@ -17,6 +17,8 @@ export PYDES_RESULTS_DIR="$HOME/pydes_results"
 export MPLBACKEND=Agg              # rysowanie bez ekranu
 # numpy nie może odpalać własnych wątków w każdym z 128 workerów
 export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
+# home jest na NFS: uv kopiuje pliki pakietów do .venv zamiast robić twarde dowiązania do cache
+export UV_LINK_MODE=copy
 
 # Wyniki są dopisywane do plików, więc stare wyniki pomieszałyby się z nowymi
 if [ -d "$PYDES_RESULTS_DIR" ] && [ -n "$(ls -A "$PYDES_RESULTS_DIR")" ]; then
