@@ -9,6 +9,7 @@ import numpy as np
 from numpy.typing import NDArray
 
 from pydes.CECProblem import CECProblem
+from pydes.ConstantStepAdapter import ConstantStepAdapter, ConstantStepAdapterConfig
 from pydes.DES import DES
 from pydes.DESConfig import DESConfig
 from pydes.ECDFVisualize import (
@@ -20,6 +21,7 @@ from pydes.ECDFVisualize import (
     plot_ecdf_from_experiments_results,
     results_file,
 )
+from pydes.ppmf import PPMFAdapter, PPMFConfig
 from pydes.SphereAdapter import SphereAdapter
 from pydes.SphereAdapterConfig import SphereAdapterConfig
 
@@ -43,19 +45,27 @@ PSETS = {
 }
 PSET_NAMES = list(PSETS)
 
-# DES variants compared in the ECDFs: name -> factory of the F adapter (None = canonical DES)
+# DES variants compared in the ECDFs: name -> factory of the F adapter (None = canonical DES).
+# The factory gets the counted batch fitness function of the run (needed by PPMF, which
+# evaluates an extra point per generation).
 DES_VARIANTS = {
-    "des": lambda: None,
-    "csa": lambda: SphereAdapter(SphereAdapterConfig()),
+    "des": lambda evaluate: None,
+    "csa": lambda evaluate: SphereAdapter(SphereAdapterConfig()),
     # "early stopping": CSA frozen for good after 50 generations without improvement of best f
-    "csa_off50": lambda: SphereAdapter(
+    "csa_off50": lambda evaluate: SphereAdapter(
         SphereAdapterConfig(stagnation_generations=50, reenable_on_progress=False)
     ),
+    # baseline: F +- 0.01 depending on r = H a^2 > 1, ~ 1, < 1
+    "step": lambda evaluate: ConstantStepAdapter(ConstantStepAdapterConfig()),
+    # reference: Previous Population Midpoint Fitness (Warchulski & Arabas 2021)
+    "ppmf": lambda evaluate: PPMFAdapter(evaluate, PPMFConfig()),
 }
 VARIANT_LABELS = {
     "des": "DES",
     "csa": "DES + CSA",
     "csa_off50": "DES + CSA off-50",  # CSA frozen after 50 generations without progress
+    "step": "DES + F ± 0.01",
+    "ppmf": "DES + PPMF",
 }
 
 
@@ -112,7 +122,7 @@ def run_des(problem, budget, popsize, seed, variant="des") -> NDArray:
         epsilon=DES_EPSILON,
         vectorized=True,
     )
-    des = DES(config, seed, f_adapter=DES_VARIANTS[variant]())
+    des = DES(config, seed, f_adapter=DES_VARIANTS[variant](recorder.evaluate_batch))
     # DES paper, Section VI-A: the initial population is uniform in the middle third of the
     # box, [l + (u - l) / 3, u - (u - l) / 3]; m(1) is its mean (DES default)
     third = (ub - lb) / 3

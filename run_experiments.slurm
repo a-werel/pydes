@@ -7,7 +7,7 @@
 #SBATCH --ntasks=1                 # liczba zadań (jeden proces Pythona z multiprocessing)
 #SBATCH --cpus-per-task=128        # cały węzeł h51-h53 = rozmiar puli procesów
 #SBATCH --mem=64G                  # pamięć RAM (128 workerów x ~0.3 GB + zapas)
-#SBATCH --time=04:00:00            # maksymalny czas wykonania (szacunek ~1 h przy 128 workerach + zapas)
+#SBATCH --time=04:00:00            # maksymalny czas wykonania (szacunek ~1 h na 3 warianty DES, ~1,7 h na 5, przy 128 workerach)
 
 # --- Polecenia do wykonania ---
 set -euo pipefail
@@ -43,9 +43,12 @@ fi
 
 # --no-editable: pydes instalowany jako zwykła kopia w .venv (jak cecpy), a nie jako ścieżka
 # w pliku pydes.pth - ta ścieżka nie działa na węzłach obliczeniowych (ModuleNotFoundError: pydes).
-# Kopia jest odświeżana przy każdym uruchomieniu, więc zawsze odpowiada aktualnemu kodowi z src/.
+# Kopia jest przebudowywana, gdy zmieni się którykolwiek plik w src/ ([tool.uv] cache-keys
+# w pyproject.toml) - bez tego uv patrzy tylko na pyproject.toml i uruchamia stary kod.
 uv sync --frozen --no-editable
-if ! uv run --frozen --no-editable python -c "import pydes, cecpy"; then
+# "from pydes import main", not "import pydes": a pydes directory without __init__.py
+# (broken install) still imports, as an empty namespace package
+if ! uv run --frozen --no-editable python -c "from pydes import main; import cecpy"; then
     echo "Nie da się zaimportować pydes/cecpy na węźle $(hostname)." >&2
     exit 1
 fi

@@ -351,6 +351,8 @@ class DES:
                 midpoint=old_mean,
                 sigma=sampling_ft,
                 best_fitness=state.best_fitness,
+                fitness=state.fitness,  # selection fitness of state.population (PPMF)
+                population_repaired=state.population_repaired,  # inside the bounds (PPMF)
             )
         else:
             ft_for_offspring = sampling_ft

@@ -233,21 +233,24 @@ def plot_ecdf(curves, pset_names, budget_per_dim, labels, path="ecdf.png", title
             if row == n_rows - 1:
                 ax.set_xlabel("log10 of (f-evals / dimension)")
 
-    # title (optional) on top, the legend below it, the plots below the legend
+    # title (optional) on top, the legend below it (as many entries per row as fit, ~2.6 inch
+    # each), the plots below the legend
     top = 1.0
     if title is not None:
         fig.suptitle(title, y=top, va="top", fontsize=10)
         top -= 0.25 / fig.get_figheight()
+    ncol = max(1, min(len(labels), int(fig.get_figwidth() / 2.6)))
+    legend_rows = -(-len(labels) // ncol)
     handles, legend_labels = axes[0, 0].get_legend_handles_labels()
     fig.legend(
         handles,
         legend_labels,
         loc="upper center",
         bbox_to_anchor=(0.5, top),
-        ncol=len(labels),
+        ncol=ncol,
         frameon=False,
     )
-    fig.tight_layout(rect=(0, 0, 1, top - 0.3 / fig.get_figheight()))
+    fig.tight_layout(rect=(0, 0, 1, top - 0.3 * legend_rows / fig.get_figheight()))
     fig.savefig(path, dpi=200)
     plt.close(fig)
 
@@ -269,7 +272,13 @@ def _load_checkpoint_errors(results_dir, dims, pset_names, alg):
         for pset_name in pset_names:
             file = results_file(results_dir, n_dims, pset_name, alg)
             if file.exists() and file.stat().st_size > 0:
-                errors[n_dims][pset_name] = np.loadtxt(file, ndmin=2)
+                rows = np.loadtxt(file, ndmin=2)
+                if rows.shape[1] != 2 + len(BUDGET_FRACTIONS):
+                    raise ValueError(
+                        f"{file}: {rows.shape[1]} columns, expected {2 + len(BUDGET_FRACTIONS)} "
+                        "(fn, seed, best error at each checkpoint) - written by an older pydes?"
+                    )
+                errors[n_dims][pset_name] = rows
             else:
                 warnings.warn(f"missing results file {file}, plotting it as 0", stacklevel=2)
                 errors[n_dims][pset_name] = np.empty((0, 2 + len(BUDGET_FRACTIONS)))
