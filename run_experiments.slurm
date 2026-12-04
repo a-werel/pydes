@@ -20,10 +20,23 @@ export OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1
 # home jest na NFS: uv kopiuje pliki pakietów do .venv zamiast robić twarde dowiązania do cache
 export UV_LINK_MODE=copy
 
+# Warianty DES z argumentów sbatch, np. `sbatch run_experiments.slurm step` dogrywa tylko wariant
+# step do istniejących wyników pozostałych (te same seedy). Bez argumentów: wszystkie warianty.
+VARIANTS=("$@")
+
 # Wyniki są dopisywane do plików, więc stare wyniki pomieszałyby się z nowymi
-if [ -d "$PYDES_RESULTS_DIR" ] && [ -n "$(ls -A "$PYDES_RESULTS_DIR")" ]; then
-    echo "Katalog $PYDES_RESULTS_DIR nie jest pusty - przenieś lub usuń stare wyniki." >&2
-    exit 1
+if [ ${#VARIANTS[@]} -eq 0 ]; then
+    if [ -d "$PYDES_RESULTS_DIR" ] && [ -n "$(ls -A "$PYDES_RESULTS_DIR")" ]; then
+        echo "Katalog $PYDES_RESULTS_DIR nie jest pusty - przenieś lub usuń stare wyniki." >&2
+        exit 1
+    fi
+else
+    for variant in "${VARIANTS[@]}"; do
+        if compgen -G "$PYDES_RESULTS_DIR/*_${variant}.txt" >/dev/null; then
+            echo "W $PYDES_RESULTS_DIR są już wyniki wariantu $variant - usuń je albo przenieś." >&2
+            exit 1
+        fi
+    done
 fi
 mkdir -p "$PYDES_RESULTS_DIR"
 
@@ -56,6 +69,6 @@ fi
 echo "Start: $(date), węzeł: $(hostname), CPU: $SLURM_CPUS_PER_TASK"
 
 # Uruchamia main() z src/pydes/__init__.py (entry point "pydes" z pyproject.toml)
-uv run --frozen --no-editable pydes
+uv run --frozen --no-editable pydes "${VARIANTS[@]}"
 
 echo "Koniec: $(date)"

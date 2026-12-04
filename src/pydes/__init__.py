@@ -1,6 +1,7 @@
 import contextlib
 import multiprocessing as mp
 import os
+import sys
 import time
 from typing import NamedTuple
 
@@ -21,7 +22,6 @@ from pydes.ECDFVisualize import (
     plot_ecdf_from_experiments_results,
     results_file,
 )
-from pydes.ppmf import PPMFAdapter, PPMFConfig
 from pydes.SphereAdapter import SphereAdapter
 from pydes.SphereAdapterConfig import SphereAdapterConfig
 
@@ -45,27 +45,22 @@ PSETS = {
 }
 PSET_NAMES = list(PSETS)
 
-# DES variants compared in the ECDFs: name -> factory of the F adapter (None = canonical DES).
-# The factory gets the counted batch fitness function of the run (needed by PPMF, which
-# evaluates an extra point per generation).
+# DES variants compared in the ECDFs: name -> factory of the F adapter (None = canonical DES)
 DES_VARIANTS = {
-    "des": lambda evaluate: None,
-    "csa": lambda evaluate: SphereAdapter(SphereAdapterConfig()),
+    "des": lambda: None,
+    "csa": lambda: SphereAdapter(SphereAdapterConfig()),
     # "early stopping": CSA frozen for good after 50 generations without improvement of best f
-    "csa_off50": lambda evaluate: SphereAdapter(
+    "csa_off50": lambda: SphereAdapter(
         SphereAdapterConfig(stagnation_generations=50, reenable_on_progress=False)
     ),
     # baseline: F +- 0.01 depending on r = H a^2 > 1, ~ 1, < 1
-    "step": lambda evaluate: ConstantStepAdapter(ConstantStepAdapterConfig()),
-    # reference: Previous Population Midpoint Fitness (Warchulski & Arabas 2021)
-    "ppmf": lambda evaluate: PPMFAdapter(evaluate, PPMFConfig()),
+    "step": lambda: ConstantStepAdapter(ConstantStepAdapterConfig()),
 }
 VARIANT_LABELS = {
     "des": "DES",
     "csa": "DES + CSA",
     "csa_off50": "DES + CSA off-50",  # CSA frozen after 50 generations without progress
     "step": "DES + F ± 0.01",
-    "ppmf": "DES + PPMF",
 }
 
 
@@ -122,7 +117,7 @@ def run_des(problem, budget, popsize, seed, variant="des") -> NDArray:
         epsilon=DES_EPSILON,
         vectorized=True,
     )
-    des = DES(config, seed, f_adapter=DES_VARIANTS[variant](recorder.evaluate_batch))
+    des = DES(config, seed, f_adapter=DES_VARIANTS[variant]())
     # DES paper, Section VI-A: the initial population is uniform in the middle third of the
     # box, [l + (u - l) / 3, u - (u - l) / 3]; m(1) is its mean (DES default)
     third = (ub - lb) / 3
@@ -211,7 +206,13 @@ def plot_results(results_dir=DEFAULT_RESULTS_DIR, dims=DIMS, fixed_targets=TARGE
 
 
 def main():
-    generate_ecdf_data()
+    """`pydes`: every variant; `pydes step csa`: only these variants, e.g. to add a new variant to
+    the results of the others (same seeds). The plots always show every variant of DES_VARIANTS."""
+    variants = tuple(sys.argv[1:]) or tuple(DES_VARIANTS)
+    unknown = [v for v in variants if v not in DES_VARIANTS]
+    if unknown:
+        raise SystemExit(f"unknown variants {unknown}, known: {list(DES_VARIANTS)}")
+    generate_ecdf_data(tasks=make_tasks(variants=variants))
     plot_results()
 
 

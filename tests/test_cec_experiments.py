@@ -121,7 +121,7 @@ def test_ecdf_curves_paper_targets_are_shared_by_algorithms_and_functions_weigh_
     np.testing.assert_allclose(fixed_a, 0.5)
 
 
-@pytest.mark.parametrize("variant", ["des", "csa", "csa_off50", "step", "ppmf"])
+@pytest.mark.parametrize("variant", ["des", "csa", "csa_off50", "step"])
 def test_run_des_variants_smoke(variant):
     # Bent Cigar, n=10: solved to 1e-8 within the budget, after which the run ends early
     errors = run_des(CECProblem(1, 10), budget=100_000, popsize=None, seed=0, variant=variant)
