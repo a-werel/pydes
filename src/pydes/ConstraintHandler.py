@@ -46,10 +46,33 @@ class ConstraintHandler:
 
     def repair(self, population: NDArray) -> NDArray:
         return self.bounce_back_boundary(population, None)
-    
-    def penalize(self, raw_fitness, population, repaired, worst_fitness) -> NDArray:
-        ...
-    
+
+    def penalize(
+        self, raw_fitness: NDArray, population: NDArray, repaired: NDArray, worst_fitness
+    ) -> NDArray:
+        """Non-Lamarckian penalty for repaired individuals.
+
+        Args:
+            raw_fitness: (lambda,) - fitness of the unrepaired population.
+            population: (lambda, N) - population before repair.
+            repaired: (lambda, N) - population after repair.
+            worst_fitness: worst fitness seen so far.
+
+        Returns:
+            (lambda,) - fitness used for selection.
+        """
+        changed = population != repaired
+        if self.repaired_detect_mode == "all":
+            repaired_individual = np.all(changed, axis=1)
+        else:
+            repaired_individual = np.any(changed, axis=1)
+        difference = population - repaired
+        squared_distance = np.sum(difference**2, axis=1)
+        penalized_fitness = worst_fitness + self.penalty_coef * squared_distance
+        fitness = np.where(repaired_individual, penalized_fitness, raw_fitness)
+        fitness = self._delete_infs_nans(fitness)
+        return fitness
+
     def bounce_back_boundary(self, population: NDArray, fitness: NDArray | None = None) -> NDArray:
         """Repairs out-of-bounds points with reflection.
 
@@ -58,7 +81,7 @@ class ConstraintHandler:
             fitness: (lambda,) - population fitness values.
 
         Returns:
-            (N, lambda) - repaired population.
+            (lambda, N) - repaired population.
         """
         lower = self.lower
         upper = self.upper

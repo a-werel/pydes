@@ -1,8 +1,9 @@
 from dataclasses import dataclass
-from pydes.ConstraintHandlerConfig import ConstraintHandlerConfig
 
 import numpy as np
 from numpy.typing import NDArray
+
+from pydes.ConstraintHandlerConfig import ConstraintHandlerConfig
 
 
 @dataclass(frozen=True)
@@ -14,17 +15,20 @@ class DESConfig:
     budget: int | None = None  # default: 10000*N
     population_size: int | None = None  # default 4*N
     selection_size: int | None = None  # default floor(population_size/2)
-    shift_learning_rate: float | None = None  # default 4 / (n + 4)
-    history_size: int | None = None
-    max_iter: int | None = None  # size of the log buffers
-    # extra - not in the canonical implementation, but effective
-    tol: float = 1e-12
+    path_learning_rate: float | None = None  # c_c - evolution path p, default 1/sqrt(N)
+    diff_weight: float | None = None  # c_d - weight of the differential term, default mu/(mu+2)
+    epsilon: float = 1e-8  # ε - scale of the isotropic N(0, I) noise
+    epsilon_decay: float | None = None  # c_ε - ε * (1 - c_ε)^(t/2), default 2/N^2
+    history_size: int | None = None  # H, default 6 + 3*sqrt(N)
+    log_buffer_size: int | None = (
+        None  # size of the log buffers, default budget // (population_size + 1)
+    )
     stop_fitness: float = -np.inf
     lamarckism: bool = False
     # Obiekt konfigurator sposobu
     bchm_config: ConstraintHandlerConfig = ConstraintHandlerConfig()
-    init_point: NDArray | None = None # starting point for newMean. Default: interval midpoint.
-    
+    init_point: NDArray | None = None  # starting point for newMean. Default: interval midpoint.
+
     # Diagnostic logging
     log_all: bool = False
     log_ft: bool = False

@@ -6,17 +6,17 @@ from numpy.typing import NDArray
 @dataclass
 class DESState:
     population: NDArray  # (lambda, N) - population (may be out of bounds)
-    population_repaired: NDArray  # (N, lambda) - population after BCHM specified by the config
+    population_repaired: NDArray  # (lambda, N) - population after BCHM specified by the config
     fitness: NDArray  # (lambda,) - fitness used for selection (with penalty)
     best_fitness: NDArray
     best_individual: NDArray  # (N,)
     worst_fitness: NDArray
     # explain those better after implementation
-    new_mean: NDArray
+    new_mean: NDArray  # (N,) - m(t), mean of the mu best points
     cum_mean: NDArray
-    pop_mean: NDArray
-    history: NDArray  # (hist_size, mu, N) - selected points divided by ft at write time
-    shift: NDArray  # (N,) - Δ(t), exponentially smoothed shift s(t) - m(t)
+    history: NDArray  # (hist_size, mu, N) - x^(t): selected points divided by ft at write time
+    shift_history: NDArray  # (hist_size, N) - Δ(t) = (m(t+1) - m(t)) / ft
+    path_history: NDArray  # (hist_size, N) - p(t), evolution path
     ft_history: NDArray  # (hist_size,)
     ft: NDArray
     hist_head: NDArray  # history write counter; slot = hist_head % hist_size
@@ -29,7 +29,7 @@ class DESState:
     diffs: NDArray  # (lambda, N) - last diffs (diagnostics)
     seed: int
 
-    # Diagnostic logs: preallocated fixed-size buffers (max_iter)
+    # Diagnostic logs: preallocated fixed-size buffers (log_buffer_size)
     ft_log: NDArray | None = None
     value_log: NDArray | None = None
     mean_log: NDArray | None = None
