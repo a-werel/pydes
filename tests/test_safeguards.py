@@ -40,8 +40,8 @@ def _run_and_trace_ft(des, population, max_iter=None):
     used_ft = []
     original = des._generate_new_population
 
-    def traced(state, next_ft=None):
-        new_state = original(state, next_ft)
+    def traced(state):
+        new_state = original(state)
         used_ft.append(float(new_state.ft))
         return new_state
 
@@ -74,15 +74,3 @@ def test_exploding_f_is_clipped():
 
     assert max(used_ft) <= des.max_ft
 
-
-def test_optimize_stops_when_nothing_can_be_evaluated():
-    # Huge F puts every point out of bounds -> repaired, never evaluated -> n_evals stalls.
-    # Without the safeguard the loop on n_evals < budget would never end.
-    stalled = 7
-    des, population = _optimizer(
-        ConstantFactorAdapter(value=1e100), budget=10**9, max_stalled_generations=stalled
-    )
-    best, used_ft = _run_and_trace_ft(des, population)
-
-    assert np.isfinite(best)
-    assert len(used_ft) < 1000  # stopped long before the (huge) budget

@@ -118,3 +118,46 @@ def test_optimize_evaluates_the_midpoint_and_can_return_it_as_best():
     seen.clear()
     _des(evaluate_midpoint=False).optimize(population * 1.0, fitness_fn, seed=0, max_iter=1)
     assert len(seen) == 8
+
+
+def test_single_specimen_goes_through_evaluate_population():
+    def batch_fn(x):  # vectorized: (k, N) -> (k,)
+        return np.sum(x**2, axis=1)
+
+    def point_fn(x):
+        return float(np.sum(x**2))
+
+    point = np.array([1.0, 2.0, 2.0])
+    for des, fn in ((_des(), point_fn), (_des(vectorized=True), batch_fn)):
+        assert des._evaluate_single_specimen(point, 0, fn) == (9.0, 1)
+        # out of bounds or out of budget: not evaluated, max_x placeholder
+        assert des._evaluate_single_specimen(point * 100, 0, fn) == (des.max_x, 0)
+        assert des._evaluate_single_specimen(point, des.budget, fn) == (des.max_x, 0)
+
+
+def test_log_mean_records_the_value_of_the_midpoint():
+    # used to crash: _evaluate_single_specimen returned a scalar, _update_logs unpacked a tuple
+    des = _des(log_mean=True)
+    population = np.random.default_rng(0).uniform(2, 6, size=(8, 3))
+    state = des.initialize(seed=0, population=population, fitness_fn=lambda x: float(np.sum(x)))
+    n_evals = state.n_evals
+    state = des._update_logs(state, lambda x: float(np.sum(x)))
+    assert state.mean_log[0] == np.sum(population.mean(axis=0))
+    assert state.n_evals == n_evals + 1
+
+
+def test_tell_counts_the_midpoint_and_can_make_it_the_best():
+    des = _des()
+    population = np.random.default_rng(0).uniform(2, 6, size=(8, 3))
+    state = des.initialize_for_ask_tell(seed=0, population=population)
+    fitness = np.sum(population**2, axis=1)
+    midpoint = np.array(state.new_mean)
+
+    told = des.tell(population, fitness, state)
+    with_midpoint = des.tell(population, fitness, state, midpoint_fitness=-1.0)
+
+    assert with_midpoint.n_evals == told.n_evals + 1
+    assert with_midpoint.best_fitness == -1.0
+    np.testing.assert_array_equal(with_midpoint.best_individual, midpoint)
+    # the midpoint is not part of the population: the same μ best, the same m(t+1)
+    np.testing.assert_array_equal(with_midpoint.new_mean, told.new_mean)

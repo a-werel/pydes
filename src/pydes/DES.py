@@ -56,6 +56,8 @@ class DES:
             else int(math.ceil(6 + math.ceil(3 * math.sqrt(N))))
         )
         self.budget = int(config.budget) if config.budget is not None else 10000 * N
+
+        # does logging acutually work and has any sense?
         self.log_buffer_size = (
             int(config.log_buffer_size)
             if config.log_buffer_size is not None
@@ -65,7 +67,6 @@ class DES:
         self.initial_ft = float(config.initial_ft)
         self.min_ft = float(config.min_ft)
         self.max_ft = float(config.max_ft)
-        self.max_stalled_generations = int(config.max_stalled_generations)
         self.stop_fitness = float(config.stop_fitness)
         self.vectorized = bool(config.vectorized)
         self.lamarckism = bool(config.lamarckism)
@@ -80,6 +81,7 @@ class DES:
         )
 
         # Optional F (σ) adaptation; None keeps F constant as in canonical DES
+        # Closure - when class needs inner class environment in order to work, that's how you do it in Python
         self.f_adapter = f_adapter
         if self.f_adapter is not None:
             # DES uses equal weights, so μ_eff = μ
@@ -104,7 +106,9 @@ class DES:
 
     def _evaluate_population(
         self, population: NDArray, n_evals: int, fitness_fn: Callable
-    ) -> tuple[NDArray, int]:
+    ) -> tuple[NDArray, NDArray]:
+        """Evaluates the rows in bounds, in order, while the budget lasts. Returns (fitness,
+        evaluated mask); rows not evaluated get max_x."""
         in_bounds = ~self.constraint_handler._infeasible_mask(population)
         budget_left = self.budget - n_evals
         # individuals are rows: (lambda, N); only the first budget_left rows can be evaluated
@@ -121,21 +125,17 @@ class DES:
                 # apply_along_axis fails on 0 rows - hence the guard
                 fitness[eval_mask] = np.apply_along_axis(fitness_fn, 1, population[eval_mask])
 
-        num_evaled = int(np.sum(eval_mask))
-        return fitness, num_evaled
+        return fitness, eval_mask
 
     def _evaluate_single_specimen(
         self, specimen: NDArray, n_evals: int, fitness_fn: Callable
-    ) -> tuple[NDArray, NDArray]:
-        in_bounds = np.all((specimen >= self.lower) & (specimen <= self.upper))
-        do_eval = in_bounds & (n_evals < self.budget)
-        if not do_eval:
-            val = self.max_x
-        elif self.vectorized:
-            val = np.asarray(fitness_fn(specimen[np.newaxis, :]))[0]
-        else:
-            val = fitness_fn(specimen)
-        return val
+    ) -> tuple[float, int]:
+        """One point as a one-row population: same bounds, budget and vectorized handling.
+        Returns (fitness, 1 if it was evaluated else 0); not evaluated -> max_x."""
+        fitness, evaluated = self._evaluate_population(
+            np.asarray(specimen)[np.newaxis, :], n_evals, fitness_fn
+        )
+        return fitness[0], int(evaluated[0])
 
     def _make_logs(self):
         m = self.log_buffer_size
@@ -195,8 +195,8 @@ class DES:
         fields = self._initial_state_fields(seed)
         if fields["new_mean"] is None:
             fields["new_mean"] = np.mean(population, axis=0)  # m(1) (Fig. 4 line 3)
-        fitness, num_evaluated = self._evaluate_population(population, n_evals, fitness_fn)
-        n_evals += num_evaluated
+        fitness, evaluated = self._evaluate_population(population, n_evals, fitness_fn)
+        n_evals += int(np.sum(evaluated))
         ft_log, value_log, mean_log, best_val_log, worst_val_log = self._make_logs()
         return DESState(
             population=population,
@@ -296,9 +296,7 @@ class DES:
 
         return state
 
-    def _generate_new_population(self, state: DESState, next_ft: float | None = None) -> DESState:
-        # Where should Ft adaptaion happen?
-
+    def _generate_new_population(self, state: DESState) -> DESState:
         mu, lam, H = self.selection_size, self.population_size, self.history_size
         cc, cd = self.path_learning_rate, self.diff_weight
 
@@ -309,13 +307,10 @@ class DES:
         selection = np.argsort(state.fitness)[:mu]
         selected_points = state.population[selection]
 
-        # F that was used to sample state.population (σ(t) in sferyczne_csa.pdf)
+        # F that was used to sample state.population
         sampling_ft = state.ft
 
         # Write to the history buffer.
-        # Points are stored divided by the F of their generation (PDF, note 3): diffs are
-        # multiplied by the current F below, so F must not act twice. With constant F = 1
-        # this is identical to canonical DES (only differences of stored points are used).
         history = state.history.copy()
         history[head] = selected_points / sampling_ft
 
@@ -341,23 +336,20 @@ class DES:
         ft_history = state.ft_history.copy()
         ft_history[head] = sampling_ft
 
-        # F for the next generation: given from outside (ask/tell), adapted, or constant
-        if next_ft is not None:
-            ft_for_offspring = next_ft
-        elif self.f_adapter is not None:
+        # F for the next generation: adapted, or constant
+        if self.f_adapter is not None:
             ft_for_offspring = self.f_adapter.adapt(
                 shift=shift,  # raw d(t); formula (2) removes the scale itself
                 population=state.population,
                 midpoint=old_mean,
                 sigma=sampling_ft,
-                best_fitness=state.best_fitness,
             )
         else:
             ft_for_offspring = sampling_ft
         # Safeguard: an adapted F must stay finite and within [min_ft, max_ft]
         if not math.isfinite(float(ft_for_offspring)):
             ft_for_offspring = sampling_ft
-        ft_for_offspring = min(self.max_ft, max(self.min_ft, float(ft_for_offspring)))
+        ft_for_offspring = np.clip(float(ft_for_offspring), self.min_ft, self.max_ft)
 
         # Sampling from history (lines 14-15): τ1, τ2, τ3 independent.
         # As in DES.R, the slot written in this iteration can also be drawn.
@@ -413,9 +405,10 @@ class DES:
     def step(self, state: DESState, fitness_fn: Callable) -> DESState:
         state = self._update_logs(state, fitness_fn)
         state = self._generate_new_population(state)
-        raw_fitness, num_evaluated = self._evaluate_population(
+        raw_fitness, evaluated = self._evaluate_population(
             state.population, state.n_evals, fitness_fn
         )
+        num_evaluated = int(np.sum(evaluated))
         repaired_population = self.constraint_handler.repair(state.population)
 
         penalty = self.constraint_handler.penalize(
@@ -434,15 +427,24 @@ class DES:
         return state.population, state
 
     def tell(
-        self, population: NDArray, fitness: NDArray, state: DESState, next_ft: float | None = None
+        self,
+        population: NDArray,
+        fitness: NDArray,
+        state: DESState,
+        midpoint_fitness: float | None = None,
     ) -> DESState:
+        """midpoint_fitness: f(m(t)) of state.new_mean, the point this population was sampled
+        around (evaluate(X(t), m(t)), Fig. 4), or None if it was not evaluated. It counts towards
+        the budget and the best-so-far result, but m(t) is not added to the population ("The
+        midpoint should not be included in the population", Sec. IV)."""
         population = np.asarray(population, self.dtype)
         fitness = np.asarray(fitness, self.dtype)
         budget_left = max(self.budget - state.n_evals, 0)
 
         # Mask: infeasible points get max_x (NaN/Inf would break sorting)
         in_bounds = np.all((population >= self.lower) & (population <= self.upper), axis=1)
-        masked = np.where(in_bounds, self.constraint_handler._delete_infs_nans(fitness), self.max_x)
+        masked = np.full_like(fitness, self.max_x)
+        masked[in_bounds] = self.constraint_handler._delete_infs_nans(fitness[in_bounds])
         # Temporary count: only feasible points were really evaluated
         num_evaled = min(int(np.sum(in_bounds)), budget_left)
 
@@ -468,6 +470,12 @@ class DES:
         if masked[best_idx] < best_fitness:
             best_fitness = masked[best_idx]
             best_individual = repaired[best_idx]
+        if midpoint_fitness is not None:
+            num_evaled += 1
+            value = self.constraint_handler._delete_infs_nans(np.asarray(midpoint_fitness))
+            if value < best_fitness:
+                best_fitness = np.asarray(value, self.dtype)
+                best_individual = np.array(state.new_mean)
 
         # Worst from the RAW fitness of feasible points (max_x placeholders excluded,
         # otherwise the next penalty would overflow), updated after the penalty (R L336-339)
@@ -486,7 +494,7 @@ class DES:
         )
         stop = bool(state.best_fitness <= self.stop_fitness)
 
-        state = self._generate_new_population(state, next_ft=next_ft)
+        state = self._generate_new_population(state)
         return dataclasses.replace(state, evaluated=np.asarray(True), stop_reached=stop)
 
     def optimize(
@@ -498,7 +506,6 @@ class DES:
         state = self.initialize(seed, population, fitness_fn)
         total_steps_in_restarts = 0
         initial_fitness_pending = True
-        stalled_generations = 0  # generations in a row without a single evaluated point
         while not self.stop(state, total_steps_in_restarts, max_iter):
             if state.stop_reached and (state.n_evals < self.budget):
                 self.rng = np.random.default_rng(seed)
@@ -519,48 +526,28 @@ class DES:
             # growing and the loop below would never end
             if not np.all(np.isfinite(population)):
                 break
-            evals_before = state.n_evals
+            # evaluate(X(t), m(t)): one batch, the midpoint last
             if state.iteration == 0:
-                fitness = state.fitness
-                if initial_fitness_pending:
+                fitness = state.fitness  # X(1) was evaluated by initialize()
+                if initial_fitness_pending:  # tell() counts X(1) itself
                     state = dataclasses.replace(state, n_evals=0)
                     initial_fitness_pending = False
+                points = np.empty((0, self.n_dims), self.dtype)
+                # X(1) is in bounds: tell() counts all of it, up to the budget
+                n_evals = min(state.n_evals + len(fitness), self.budget)
             else:
-                fitness, _ = self._evaluate_population(population, state.n_evals, fitness_fn)
-            midpoint = state.new_mean  # m(t): the point this population was generated around
-            state = self.tell(population, fitness, state)
+                points, n_evals = population, state.n_evals
+            if self.evaluate_midpoint:
+                points = np.vstack([points, state.new_mean])
+            values, evaluated = self._evaluate_population(points, n_evals, fitness_fn)
+            if state.iteration > 0:
+                fitness = values[: len(population)]
+            midpoint_fitness = None
+            if self.evaluate_midpoint and evaluated[-1]:
+                midpoint_fitness = values[-1]
+            state = self.tell(population, fitness, state, midpoint_fitness)
             total_steps_in_restarts += 1
-            # Safeguard: stop if nothing could be evaluated for too long (budget never used up).
-            # Counts population evaluations only, so a feasible midpoint can't hide a stall.
-            stalled_generations = stalled_generations + 1 if state.n_evals == evals_before else 0
-            if stalled_generations >= self.max_stalled_generations:
-                break
-            state = self._evaluate_midpoint(state, midpoint, fitness_fn)
         return state.best_fitness, state.best_individual
-
-    def _evaluate_midpoint(self, state: DESState, midpoint: NDArray, fitness_fn: Callable):
-        """evaluate(X(t), m(t)) from Fig. 4 (lines 4, 22): the midpoint is evaluated after its
-        population, counts towards the budget and the best-so-far result, but is not added to
-        the population ("The midpoint should not be included in the population", Sec. IV).
-        Skipped when disabled, out of budget or outside the bounds (infeasible points are never
-        evaluated). Only optimize() does this; an external ask/tell loop has to do it itself."""
-        in_bounds = bool(np.all((midpoint >= self.lower) & (midpoint <= self.upper)))
-        if not (self.evaluate_midpoint and in_bounds and state.n_evals < self.budget):
-            return state
-        if self.vectorized:
-            value = np.asarray(fitness_fn(midpoint[np.newaxis, :]))[0]
-        else:
-            value = fitness_fn(midpoint)
-        value = float(self.constraint_handler._delete_infs_nans(np.asarray(value)))
-        best_fitness, best_individual = state.best_fitness, state.best_individual
-        if value < best_fitness:
-            best_fitness, best_individual = np.asarray(value, self.dtype), np.array(midpoint)
-        return dataclasses.replace(
-            state,
-            n_evals=state.n_evals + 1,
-            best_fitness=best_fitness,
-            best_individual=best_individual,
-        )
 
     def stop(self, state: DESState, total_steps_in_restarts: int, max_iter: int | None = None):
         return (

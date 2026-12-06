@@ -49,17 +49,12 @@ PSET_NAMES = list(PSETS)
 DES_VARIANTS = {
     "des": lambda: None,
     "csa": lambda: SphereAdapter(SphereAdapterConfig()),
-    # "early stopping": CSA frozen for good after 50 generations without improvement of best f
-    "csa_off50": lambda: SphereAdapter(
-        SphereAdapterConfig(stagnation_generations=50, reenable_on_progress=False)
-    ),
     # baseline: F +- 0.01 depending on r = H a^2 > 1, ~ 1, < 1
     "step": lambda: ConstantStepAdapter(ConstantStepAdapterConfig()),
 }
 VARIANT_LABELS = {
     "des": "DES",
     "csa": "DES + CSA",
-    "csa_off50": "DES + CSA off-50",  # CSA frozen after 50 generations without progress
     "step": "DES + F ± 0.01",
 }
 
