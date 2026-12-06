@@ -10,6 +10,10 @@ from pydes.DESConfig import DESConfig
 from pydes.DESState import DESState
 from pydes.F_Adapter import F_Adapter
 
+# optimize() stops after this many generations in a row in which no point of the population could
+# be evaluated (all out of bounds, e.g. F exploded): n_evals would stop growing, the loop never end
+MAX_IDLE_GENERATIONS = 100
+
 
 class DES:
     def __init__(self, config: DESConfig, seed: int, f_adapter: F_Adapter | None = None):
@@ -506,6 +510,7 @@ class DES:
         state = self.initialize(seed, population, fitness_fn)
         total_steps_in_restarts = 0
         initial_fitness_pending = True
+        idle_generations = 0
         while not self.stop(state, total_steps_in_restarts, max_iter):
             if state.stop_reached and (state.n_evals < self.budget):
                 self.rng = np.random.default_rng(seed)
@@ -542,11 +547,20 @@ class DES:
             values, evaluated = self._evaluate_population(points, n_evals, fitness_fn)
             if state.iteration > 0:
                 fitness = values[: len(population)]
+            # X(1) was evaluated by initialize(); m(t) alone does not count (it would use up the
+            # budget one evaluation per generation)
+            population_evaluated = state.iteration == 0 or bool(
+                np.any(evaluated[: len(population)])
+            )
             midpoint_fitness = None
             if self.evaluate_midpoint and evaluated[-1]:
                 midpoint_fitness = values[-1]
             state = self.tell(population, fitness, state, midpoint_fitness)
             total_steps_in_restarts += 1
+            # Safeguard, see MAX_IDLE_GENERATIONS
+            idle_generations = 0 if population_evaluated else idle_generations + 1
+            if idle_generations >= MAX_IDLE_GENERATIONS:
+                break
         return state.best_fitness, state.best_individual
 
     def stop(self, state: DESState, total_steps_in_restarts: int, max_iter: int | None = None):

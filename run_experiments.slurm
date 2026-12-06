@@ -25,7 +25,19 @@ export UV_LINK_MODE=copy
 VARIANTS=("$@")
 
 # Wyniki są dopisywane do plików, więc stare wyniki pomieszałyby się z nowymi
-if [ ${#VARIANTS[@]} -eq 0 ]; then
+if [ -n "${PYDES_DIMS:-}" ]; then
+    # tylko wybrane wymiary, np. sbatch --export=ALL,PYDES_DIMS=10 run_experiments.slurm [warianty]:
+    # nie może być wyników tych wymiarów (dla podanych wariantów albo dla żadnego)
+    IFS=',' read -ra DIMS_TO_RUN <<< "$PYDES_DIMS"
+    for d in "${DIMS_TO_RUN[@]}"; do
+        for variant in "${VARIANTS[@]:-}"; do
+            if compgen -G "$PYDES_RESULTS_DIR/D${d}_*${variant:+_$variant}.txt" >/dev/null; then
+                echo "W $PYDES_RESULTS_DIR są już wyniki D=$d ${variant:-} - usuń je albo przenieś." >&2
+                exit 1
+            fi
+        done
+    done
+elif [ ${#VARIANTS[@]} -eq 0 ]; then
     if [ -d "$PYDES_RESULTS_DIR" ] && [ -n "$(ls -A "$PYDES_RESULTS_DIR")" ]; then
         echo "Katalog $PYDES_RESULTS_DIR nie jest pusty - przenieś lub usuń stare wyniki." >&2
         exit 1

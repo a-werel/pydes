@@ -202,12 +202,21 @@ def plot_results(results_dir=DEFAULT_RESULTS_DIR, dims=DIMS, fixed_targets=TARGE
 
 def main():
     """`pydes`: every variant; `pydes step csa`: only these variants, e.g. to add a new variant to
-    the results of the others (same seeds). The plots always show every variant of DES_VARIANTS."""
+    the results of the others (same seeds). PYDES_DIMS=10,30 runs only these dimensions. The plots
+    always show every variant of DES_VARIANTS and every dimension of DIMS."""
     variants = tuple(sys.argv[1:]) or tuple(DES_VARIANTS)
     unknown = [v for v in variants if v not in DES_VARIANTS]
     if unknown:
         raise SystemExit(f"unknown variants {unknown}, known: {list(DES_VARIANTS)}")
-    generate_ecdf_data(tasks=make_tasks(variants=variants))
+    dims = (
+        [int(d) for d in os.environ["PYDES_DIMS"].split(",")]
+        if os.environ.get("PYDES_DIMS")
+        else DIMS
+    )
+    unknown = [d for d in dims if d not in DIMS]
+    if unknown:
+        raise SystemExit(f"unknown dimensions {unknown}, known: {DIMS}")
+    generate_ecdf_data(tasks=make_tasks(dims=dims, variants=variants))
     plot_results()
 
 

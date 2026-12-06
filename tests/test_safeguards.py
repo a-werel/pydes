@@ -74,3 +74,13 @@ def test_exploding_f_is_clipped():
 
     assert max(used_ft) <= des.max_ft
 
+
+
+def test_optimize_stops_when_nothing_can_be_evaluated():
+    # Huge F puts every point out of bounds -> repaired, never evaluated -> n_evals stalls.
+    # Without the safeguard the loop on n_evals < budget would never end.
+    des, population = _optimizer(ConstantFactorAdapter(value=1e100), budget=10**9)
+    best, used_ft = _run_and_trace_ft(des, population)
+
+    assert np.isfinite(best)
+    assert len(used_ft) < 1000  # stopped long before the (huge) budget
