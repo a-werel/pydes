@@ -48,13 +48,17 @@ PSET_NAMES = list(PSETS)
 # DES variants compared in the ECDFs: name -> factory of the F adapter (None = canonical DES)
 DES_VARIANTS = {
     "des": lambda: None,
-    "csa": lambda: SphereAdapter(SphereAdapterConfig()),
+    # spherical CSA with a gentler gain: alpha * H ~ 0.2 was best in a short alpha x H sweep
+    # (D = 10, 30); the default alpha = 0.17, H = 2 let F explode
+    "csa_a004_H5": lambda: SphereAdapter(SphereAdapterConfig(alpha=0.04, history_size=5)),
+    "csa_a002_H10": lambda: SphereAdapter(SphereAdapterConfig(alpha=0.02, history_size=10)),
     # baseline: F +- 0.01 depending on r = H a^2 > 1, ~ 1, < 1
     "step": lambda: ConstantStepAdapter(ConstantStepAdapterConfig()),
 }
 VARIANT_LABELS = {
     "des": "DES",
-    "csa": "DES + CSA",
+    "csa_a004_H5": "DES + CSA α=0.04 H=5",
+    "csa_a002_H10": "DES + CSA α=0.02 H=10",
     "step": "DES + F ± 0.01",
 }
 

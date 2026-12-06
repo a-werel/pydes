@@ -32,12 +32,14 @@ class ConstantStepAdapter(F_Adapter):
         config = config if config is not None else ConstantStepAdapterConfig()
         self.step = float(config.step)
         self.tolerance = config.tolerance
+        self.config = config  # setup() for another n starts from the config again
         self.history_size = config.history_size
         self.n_dims = None
         self.reset()
 
     def setup(self, n_dims: int, mu_eff: float) -> None:
         self.n_dims = n_dims
+        self.history_size = self.config.history_size
         if self.history_size is None:
             c_sigma = (mu_eff + 2) / (n_dims + mu_eff + 5)
             self.history_size = max(2, floor((2 - c_sigma) / c_sigma + 0.5))

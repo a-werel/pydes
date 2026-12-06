@@ -25,16 +25,17 @@ class SphereAdapter(F_Adapter):
 
         self.delta_max = config.delta_max if config.delta_max is not None else 1.0
 
-        # μ_eff and H depend on n and μ, so unless given explicitly they are set in setup()
+        # μ_eff and H depend on n and μ, so unless given explicitly they are set in setup().
+        # The config values are kept apart, so that setup() for another n starts from them again
+        self.config = config
         self.mu_eff = config.mu_eff
-
         self.history_size = config.history_size
         self.reset()
 
     def setup(self, n_dims: int, mu_eff: float) -> None:
-        if self.mu_eff is None:
-            self.mu_eff = float(mu_eff)
+        self.mu_eff = float(self.config.mu_eff if self.config.mu_eff is not None else mu_eff)
         c_sigma = (self.mu_eff + 2) / (n_dims + self.mu_eff + 5)
+        self.history_size = self.config.history_size
         if self.history_size is None:
             # round half up, as in the PDF (Python's round() rounds half to even)
             self.history_size = max(2, floor((2 - c_sigma) / c_sigma + 0.5))
